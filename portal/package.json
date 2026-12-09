@@ -1,0 +1,16 @@
+{
+  "name": "gateway-portal",
+  "version": "1.0.0",
+  "description": "本地 API 聚合门户：渠道可用性监控 + 19 针协议取证 + 并发峰值压测",
+  "main": "server.mjs",
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs",
+    "mock": "node mock-gateway.mjs"
+  },
+  "keywords": ["new-api", "gateway", "probe", "status"],
+  "license": "MIT",
+  "dependencies": {
+    "gpt-tokenizer": "^2.9.0"
+  }
+}

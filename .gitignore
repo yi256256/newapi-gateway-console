@@ -1,0 +1,26 @@
+# 运行时与构建产物（不入库）
+*.exe
+_build/
+_dl/
+logs/
+portal/data/
+node_modules/
+
+# 数据库（含渠道密钥与用户密码哈希，绝不入库）
+one-api.db
+one-api.db-shm
+one-api.db-wal
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log
+
+# 临时文件
+*.tmp
+_probe*.ndjson
+
+# 本地助手记忆与调试产物
+.workbuddy/

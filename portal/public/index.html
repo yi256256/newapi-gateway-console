@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>聚合控制台 · 渠道状态与协议探测</title>
+<link rel="stylesheet" href="/style.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%234f46e5'/><text x='16' y='23' font-size='17' font-family='sans-serif' font-weight='bold' fill='white' text-anchor='middle'>A</text></svg>">
+</head>
+<body>
+
+<header class="top">
+  <div class="top-in">
+    <div class="brand">
+      <div class="logo">A</div>
+      <div>聚合控制台<small>GATEWAY CONSOLE</small></div>
+    </div>
+    <nav class="tabs">
+      <button class="tab on" data-view="status">渠道状态</button>
+      <button class="tab" data-view="probe">19 针探测</button>
+      <button class="tab" data-view="load">峰值压测</button>
+      <button class="tab" data-view="settings">设置</button>
+    </nav>
+    <div class="top-right">
+      <span class="pill-live"><i class="dot" id="liveDot"></i><span id="liveText">监控中</span></span>
+      <a class="btn sm" id="consoleLink" href="http://127.0.0.1:3000" target="_blank" rel="noopener">打开 New API 控制台 ↗</a>
+    </div>
+  </div>
+</header>
+
+<div class="wrap">
+
+  <!-- ============ 渠道状态 ============ -->
+  <section class="view on" id="view-status">
+    <h1 class="h1">渠道可用性</h1>
+    <p class="sub">实时探测每个上游渠道的连通性、延迟与 24 小时可用率。数据由本地监控进程定时主动探测，不依赖上游自报。</p>
+
+    <div class="stats">
+      <div class="stat"><div class="k">渠道总数</div><div class="v" id="stTotal">–</div></div>
+      <div class="stat"><div class="k">已启用</div><div class="v" id="stEnabled">–</div></div>
+      <div class="stat"><div class="k">当前健康</div><div class="v okv" id="stHealthy">–</div></div>
+      <div class="stat"><div class="k">整体 24h 可用率</div><div class="v" id="stUptime">–<small>%</small></div></div>
+    </div>
+
+    <div class="card">
+      <div class="card-h">
+        <h3>渠道列表</h3>
+        <span class="tag" id="dbHint">读取 New API 数据库</span>
+        <div class="spacer"></div>
+        <label class="row" style="font-size:12px;color:var(--text-2);gap:6px;margin-right:4px">
+          <input type="checkbox" id="autoRefresh" checked style="width:auto"> 自动刷新
+        </label>
+        <button class="btn sm" id="refreshBtn">立即刷新</button>
+      </div>
+      <div id="channelsWrap"><div class="empty"><div class="ico">⏳</div><p>正在加载渠道数据…</p></div></div>
+    </div>
+  </section>
+
+  <!-- ============ 19 针探测 ============ -->
+  <section class="view" id="view-probe">
+    <h1 class="h1">19 针协议取证</h1>
+    <p class="sub">对任意 OpenAI 兼容网关做黑盒体检：流式鉴伪、模型验真、上下文防篡改、解码边界、多模态与账单对账。</p>
+
+    <div class="probe-layout">
+      <!-- 左：参数 -->
+      <div class="sticky">
+        <div class="card">
+          <div class="card-h"><h3>连接参数</h3></div>
+          <div class="card-b" style="display:flex;flex-direction:column;gap:13px">
+            <div class="field">
+              <label>网关地址 (Base URL)</label>
+              <input type="text" id="pBaseUrl" placeholder="https://api.example.com 或 含 /v1" class="mono">
+              <span class="hint">自动兼容裸域名、/v1、完整端点</span>
+            </div>
+            <div class="field">
+              <label>API Key</label>
+              <input type="password" id="pApiKey" placeholder="sk-..." class="mono" autocomplete="off">
+              <span class="hint">仅在本机内存中使用，测完自动清空，不写日志</span>
+            </div>
+            <div class="field">
+              <label>模型</label>
+              <div class="row">
+                <input type="text" id="pModel" placeholder="gpt-4o / gpt-4o-mini" class="mono" style="flex:1">
+                <button class="btn sm" id="syncModelsBtn" title="从 /v1/models 拉取">同步</button>
+              </div>
+              <select id="pModelList" style="display:none"></select>
+            </div>
+
+            <div class="field">
+              <label>测试模式</label>
+              <div class="seg" id="modeSeg">
+                <button data-mode="quick">极速 8 针</button>
+                <button data-mode="full" class="on">标准 19 针</button>
+                <button data-mode="deep">深度</button>
+              </div>
+              <span class="hint" id="modeHint">覆盖全部 19 项，长前缀缓存按 900 tok 复读</span>
+            </div>
+
+            <div class="notice">
+              <span>🔒</span>
+              <div><b>零留存</b>：密钥只在本次请求栈帧内直发目标网关，不落盘、不写 Cookie、测完即清空输入框。</div>
+            </div>
+
+            <div class="row" style="gap:8px">
+              <button class="btn primary" id="runProbeBtn" style="flex:1;justify-content:center">开始 19 针探测</button>
+              <button class="btn" id="stopProbeBtn" disabled>停止</button>
+            </div>
+            <div class="pbar" id="probeBar" style="display:none"><i style="width:0%"></i></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 右：结果 -->
+      <div style="display:flex;flex-direction:column;gap:16px;min-width:0">
+        <div class="card" id="probeIdle">
+          <div class="empty">
+            <div class="ico">🧪</div>
+            <h4>尚未开始探测</h4>
+            <p>填写左侧连接参数后点击「开始 19 针探测」。全过程为真实网络请求，会产生少量上游 Token 消耗（标准模式约 4k~6k 输入 Token）。</p>
+          </div>
+        </div>
+
+        <div class="card" id="probeRunning" style="display:none">
+          <div class="card-h"><h3>探针执行中</h3><span class="tag" id="runModelTag"></span><div class="spacer"></div><span class="tag" id="runStep">0 / 19</span></div>
+          <div class="card-b"><div class="plist" id="probeList"></div></div>
+        </div>
+
+        <div class="card" id="probeScore" style="display:none">
+          <div class="score-card">
+            <div class="dial">
+              <svg width="108" height="108" viewBox="0 0 108 108">
+                <circle cx="54" cy="54" r="46" fill="none" stroke="#edeff4" stroke-width="9"></circle>
+                <circle id="dialArc" cx="54" cy="54" r="46" fill="none" stroke="#4f46e5" stroke-width="9"
+                        stroke-linecap="round" stroke-dasharray="289" stroke-dashoffset="289"></circle>
+              </svg>
+              <div class="mid"><div><b id="scoreNum">0</b><span>SCORE</span></div></div>
+            </div>
+            <div style="flex:1">
+              <div class="row" style="gap:14px;margin-bottom:8px">
+                <span class="grade" id="scoreGrade">–</span>
+                <span class="badge mute" id="scoreVerdict">–</span>
+              </div>
+              <div class="score-meta">
+                <div class="m"><div class="k">通过</div><div class="v" style="color:var(--ok)" id="mPass">0</div></div>
+                <div class="m"><div class="k">警告</div><div class="v" style="color:var(--warn)" id="mWarn">0</div></div>
+                <div class="m"><div class="k">失败</div><div class="v" style="color:var(--bad)" id="mFail">0</div></div>
+                <div class="m"><div class="k">耗时</div><div class="v" id="mDur">–</div></div>
+              </div>
+              <div style="font-size:12px;color:var(--muted);margin-top:8px" id="scoreTarget"></div>
+            </div>
+            <button class="btn sm" id="exportBtn">导出 JSON</button>
+          </div>
+        </div>
+
+        <div class="card" id="probeResults" style="display:none">
+          <div class="card-h"><h3>逐针回执</h3><div class="spacer"></div><span class="tag">点击行展开细节</span></div>
+          <div style="overflow:auto"><table class="r-table" id="resultTable"></table></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 峰值压测 ============ -->
+  <section class="view" id="view-load">
+    <h1 class="h1">并发峰值压测</h1>
+    <p class="sub">按 1 → N 的并发梯度逐级加压，测量每个档位的真实吞吐（输出 tok/s）、首字延迟分布与成功率，找出该网关的峰值承载点。</p>
+
+    <div class="grid-2" style="align-items:start">
+      <div class="card">
+        <div class="card-h"><h3>压测参数</h3></div>
+        <div class="card-b" style="display:flex;flex-direction:column;gap:13px">
+          <div class="field">
+            <label>网关地址 (Base URL)</label>
+            <input type="text" id="lBaseUrl" placeholder="https://api.example.com" class="mono">
+          </div>
+          <div class="field">
+            <label>API Key</label>
+            <input type="password" id="lApiKey" placeholder="sk-..." class="mono" autocomplete="off">
+          </div>
+          <div class="field">
+            <label>模型</label>
+            <input type="text" id="lModel" placeholder="gpt-4o-mini" class="mono">
+          </div>
+          <div class="grid-2">
+            <div class="field">
+              <label>最大并发</label>
+              <select id="lMaxConc">
+                <option value="4">4（轻量）</option>
+                <option value="8" selected>8（推荐）</option>
+                <option value="12">12</option>
+                <option value="16">16（高负载）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>单请求 max_tokens</label>
+              <input type="number" id="lMaxTokens" value="200" min="32" max="1024">
+            </div>
+          </div>
+          <div class="notice warn"><span>⚠️</span><div>压测会并发打满上游并产生真实 Token 消耗，请先从低并发开始，避免影响生产渠道。</div></div>
+          <div class="row">
+            <button class="btn primary" id="runLoadBtn" style="flex:1;justify-content:center">开始爬坡压测</button>
+            <button class="btn" id="stopLoadBtn" disabled>停止</button>
+          </div>
+          <div class="pbar" id="loadBar" style="display:none"><i style="width:0%"></i></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-h"><h3>实时结果</h3><div class="spacer"></div><span class="tag" id="loadStage">待开始</span></div>
+        <div class="card-b" id="loadBody">
+          <div class="empty" style="padding:36px 12px">
+            <div class="ico">📈</div>
+            <h4>等待压测</h4>
+            <p>结果将按并发档位逐级输出，并标注吞吐峰值点。</p>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card" id="loadChartCard" style="display:none;margin-top:16px">
+      <div class="card-h"><h3>吞吐 - 并发曲线</h3></div>
+      <div class="card-b chart-box"><div id="loadChart"></div>
+        <div class="legend"><span><i style="background:#4f46e5"></i>输出吞吐 tok/s</span><span style="color:var(--muted)">首字延迟见上表 TTFT P50 / P95</span></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 设置 ============ -->
+  <section class="view" id="view-settings">
+    <h1 class="h1">设置</h1>
+    <p class="sub">配置 New API 数据源与监控节奏。修改后立即生效。</p>
+
+    <div class="card" style="max-width:720px">
+      <div class="card-h"><h3>数据源与监控</h3></div>
+      <div class="card-b" style="display:flex;flex-direction:column;gap:15px">
+        <div class="field">
+          <label>New API 数据库路径</label>
+          <input type="text" id="sDbPath" class="mono" placeholder="D:/云服务器备份/newapi1209/data/one-api.db">
+          <span class="hint">只读访问 SQLite 中的渠道表，用于展示渠道名称、状态与密钥探测</span>
+        </div>
+        <div class="grid-2">
+          <div class="field">
+            <label>探测间隔（秒）</label>
+            <input type="number" id="sInterval" min="30" max="3600" value="180">
+            <span class="hint">每个渠道两次探测之间的最小间隔</span>
+          </div>
+          <div class="field">
+            <label>New API 控制台地址</label>
+            <input type="text" id="sApiUrl" class="mono" placeholder="http://127.0.0.1:3000">
+            <span class="hint">右上角「打开控制台」按钮跳转地址</span>
+          </div>
+        </div>
+        <div class="row">
+          <button class="btn primary" id="saveConfigBtn">保存设置</button>
+          <span id="cfgMsg" style="font-size:12px;color:var(--muted)"></span>
+        </div>
+        <div class="notice"><span>ℹ️</span><div>渠道探测使用 New API 渠道表中的密钥直接访问该渠道的 <code>/v1/models</code>，只做连通性验证，不消耗生成 Token。</div></div>
+      </div>
+    </div>
+  </section>
+
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script src="/app.js"></script>
+</body>
+</html>
