@@ -5,6 +5,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Monitor, findNewApiDb } from './lib/monitor.mjs';
 import { runProbes, runLoad, probeMeta, normalizeTarget } from './lib/engine.mjs';
+import { ProbeScheduler } from './lib/scheduler.mjs';
+import { Cleaner } from './lib/cleaner.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -37,6 +39,9 @@ if (!config.newApiDb) {
 }
 
 const monitor = new Monitor({ rootDir: ROOT, dataDir: DATA, config });
+const scheduler = new ProbeScheduler({ dataDir: DATA, config });
+// 24h 滑动清理：数据库消费日志 + 运行日志文件（由 /api/config 更新 dbPath）
+const cleaner = new Cleaner({ dbPath: config.newApiDb || null, logDir: path.join(ROOT, 'logs') });
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -136,7 +141,26 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (p === '/api/groups' && req.method === 'GET') {
-      return sendJson(res, 200, { ok: true, ...monitor.groupSnapshot() });
+      const windowKey = url.searchParams.get('window') || '24h';
+      const snap = monitor.groupSnapshot(windowKey);
+      // 每分组附加当前生效的探测模型（卡片展示/选择用）
+      snap.groups = snap.groups.map((g) => ({ ...g, probeModel: scheduler.effectiveModel(g.name) }));
+      return sendJson(res, 200, { ok: true, ...snap, probeReports: scheduler.latestByGroup(), probeModel: scheduler.currentModel() });
+    }
+
+    // 分组状态卡片上的探测模型选择（管理员）：保存到 probeScheduler.groupModels
+    if (p === '/api/group-model' && req.method === 'POST') {
+      const body = await readBody(req);
+      const group = String(body.group || '').trim();
+      const model = String(body.model || '').trim();
+      if (!group) return sendJson(res, 400, { ok: false, error: '缺少 group' });
+      config = scheduler.setGroupModel(group, model);
+      saveConfig(config);
+      return sendJson(res, 200, { ok: true, group, model: scheduler.effectiveModel(group) });
+    }
+
+    if (p === '/api/probe-history' && req.method === 'GET') {
+      return sendJson(res, 200, { ok: true, ...scheduler.snapshot() });
     }
 
     if (p.startsWith('/api/status/probe/') && req.method === 'POST') {
@@ -155,6 +179,10 @@ const server = http.createServer(async (req, res) => {
       saveConfig(config);
       monitor.config = config;
       monitor.scan();
+      // 定时探测配置可能已变更：重载历史并按新间隔重启调度
+      scheduler.config = config;
+      scheduler.restart();
+      cleaner.dbPath = config.newApiDb || null;
       return sendJson(res, 200, { ok: true, config, snapshot: monitor.snapshot() });
     }
 
@@ -239,6 +267,8 @@ const server = http.createServer(async (req, res) => {
 });
 
 monitor.start();
+scheduler.start();
+cleaner.start();
 server.listen(PORT, HOST, () => {
   console.log(`[portal] 聚合门户已启动 http://${HOST === '0.0.0.0' ? '127.0.0.1' : HOST}:${PORT}`);
   console.log(`[portal] New API 数据库：${config.newApiDb || '未找到（可在页面内配置）'}`);

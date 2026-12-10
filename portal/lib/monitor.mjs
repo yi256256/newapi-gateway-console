@@ -13,6 +13,68 @@ const DEFAULT_BASE = {
 };
 
 const HISTORY_KEEP = 576; // 约 24h @ 2.5min
+const HISTORY_TTL = 24 * 3600 * 1000; // 滑动窗口：探测历史只留 24h
+const AGG_TTL = 30 * 24 * 3600 * 1000; // 小时聚合快照保留 30 天（支撑 7d/30d 视图）
+
+// 支持的时间窗口（秒）。全部 ≤ 24h，均使用原始探测样本与消费日志
+const WINDOWS = { '1h': 3600, '6h': 21600, '12h': 43200, '24h': 86400 };
+
+// 厂商映射：渠道 type 优先，模型名前缀兜底（截图按厂商分区展示）
+const VENDOR_BY_TYPE = {
+  1: 'OpenAI', 3: 'OpenAI', 8: 'Custom',
+  14: 'Anthropic', 15: 'Anthropic', 34: 'Anthropic',
+  24: 'Google', 25: 'Google',
+  33: 'DeepSeek', 41: 'xAI', 42: 'Moonshot',
+  29: 'Qwen', 31: 'Zhipu', 23: 'Baidu',
+  30: 'ByteDance', 36: 'Moonshot', 39: 'MiniMax',
+};
+const VENDOR_BY_MODEL = [
+  [/^(gpt|o1|o3|o4|chatgpt|davinci|text-embedding|dall-e|whisper|codex)/i, 'OpenAI'],
+  [/^claude/i, 'Anthropic'],
+  [/^grok/i, 'xAI'],
+  [/^(gemini|gemma|imagen)/i, 'Google'],
+  [/^deepseek/i, 'DeepSeek'],
+  [/^glm/i, 'Zhipu'],
+  [/^(kimi|moonshot)/i, 'Moonshot'],
+  [/^qwen/i, 'Qwen'],
+  [/^doubao/i, 'ByteDance'],
+  [/^(minimax|abab)/i, 'MiniMax'],
+  [/^mimo/i, 'Xiaomi'],
+  [/^sensenova/i, 'SenseNova'],
+  [/^ernie/i, 'Baidu'],
+  [/^hunyuan/i, 'Tencent'],
+  [/^(spark|generalv)/i, 'iFlytek'],
+  [/^llama/i, 'Meta'],
+  [/^(mistral|mixtral)/i, 'Mistral'],
+];
+const VENDOR_ORDER = ['OpenAI', 'Anthropic', 'xAI', 'Google', 'DeepSeek', 'Zhipu', 'Moonshot', 'Qwen', 'ByteDance', 'MiniMax', 'Xiaomi', 'SenseNova', 'Baidu', 'Tencent', 'iFlytek', 'Meta', 'Mistral', 'Custom', '其它'];
+
+function vendorOfType(type) {
+  return VENDOR_BY_TYPE[type] || null;
+}
+function vendorOfModel(model) {
+  for (const [re, v] of VENDOR_BY_MODEL) if (re.test(model)) return v;
+  return null;
+}
+// 分组主要厂商：模型名前缀众数优先（glm/kimi/deepseek 等按模型归类），
+// 没有可识别模型名时用渠道 type 兜底
+function vendorOfGroup(channels, models) {
+  const counts = new Map();
+  for (const m of models) {
+    const v = vendorOfModel(m);
+    if (v) counts.set(v, (counts.get(v) || 0) + 1);
+  }
+  if (counts.size) {
+    // 众数并列时按 VENDOR_ORDER 顺序取先者，保证稳定
+    return [...counts.entries()]
+      .sort((a, b) => b[1] - a[1] || VENDOR_ORDER.indexOf(a[0]) - VENDOR_ORDER.indexOf(b[0]))[0][0];
+  }
+  for (const c of channels) {
+    const v = vendorOfType(c.type);
+    if (v) return v;
+  }
+  return '其它';
+}
 
 export function findNewApiDb(rootDir) {
   const candidates = [];
@@ -125,7 +187,9 @@ export class Monitor {
     this.dataDir = dataDir;
     this.config = config;
     this.historyPath = path.join(dataDir, 'status-history.json');
+    this.aggPath = path.join(dataDir, 'agg-history.json');
     this.history = {};
+    this.agg = []; // 小时聚合 [{t(小时桶), groups:{name:{ok,total,ms}}} ]，保留 30 天
     this.channels = [];
     this.dbError = null;
     this.lastScan = 0;
@@ -133,6 +197,72 @@ export class Monitor {
     this.timer = null;
     this.inflight = new Set();
     this.loadHistory();
+    this.loadAgg();
+  }
+
+  // ===== 小时聚合快照（支撑 7d/30d 视图）=====
+  loadAgg() {
+    try {
+      this.agg = JSON.parse(fs.readFileSync(this.aggPath, 'utf8'));
+      if (!Array.isArray(this.agg)) this.agg = [];
+      this.pruneAgg();
+    } catch {
+      this.agg = [];
+    }
+  }
+
+  saveAgg() {
+    try {
+      fs.mkdirSync(this.dataDir, { recursive: true });
+      fs.writeFileSync(this.aggPath, JSON.stringify(this.agg));
+    } catch {
+      /* ignore */
+    }
+  }
+
+  pruneAgg() {
+    const cutoff = Date.now() - AGG_TTL;
+    this.agg = this.agg.filter((a) => a.t >= cutoff);
+  }
+
+  // 把某个小时桶内（[t, t+3600s) ）的原始样本按分组聚合落盘。t 为小时桶起点毫秒。
+  rollupHour(tBucket) {
+    if (this.agg.some((a) => a.t === tBucket)) return false; // 已落盘
+    const start = tBucket;
+    const end = tBucket + 3600 * 1000;
+    const perGroup = new Map();
+    for (const c of this.channels) {
+      const h = this.history[c.id];
+      if (!h?.samples?.length) continue;
+      const names = String(c.group || 'default').split(',').map((s) => s.trim()).filter(Boolean);
+      for (const s of h.samples) {
+        if (s.t < start || s.t >= end) continue;
+        for (const g of names) {
+          const e = perGroup.get(g) || { ok: 0, total: 0, ms: 0, msN: 0 };
+          e.total += 1;
+          if (s.ok) {
+            e.ok += 1;
+            if (s.ms > 0) {
+              e.ms += s.ms;
+              e.msN += 1;
+            }
+          }
+          perGroup.set(g, e);
+        }
+      }
+    }
+    const groups = {};
+    for (const [g, e] of perGroup) groups[g] = e;
+    this.agg.push({ t: tBucket, groups });
+    this.pruneAgg();
+    this.saveAgg();
+    return true;
+  }
+
+  // 定时调用：把「上一个完整小时桶」聚合落盘
+  rollupPreviousHour() {
+    const nowBucket = Math.floor(Date.now() / 3600000) * 3600000;
+    return this.rollupHour(nowBucket - 3600000);
   }
 
   loadHistory() {
@@ -143,8 +273,21 @@ export class Monitor {
     }
   }
 
+  // 滑动窗口清理：丢弃 24h 之前的探测样本（条数上限作为双保险）
+  pruneHistory() {
+    const cutoff = Date.now() - HISTORY_TTL;
+    for (const id of Object.keys(this.history)) {
+      const h = this.history[id];
+      if (h?.samples?.length) {
+        h.samples = h.samples.filter((s) => s.t >= cutoff);
+        if (!h.samples.length) delete this.history[id];
+      }
+    }
+  }
+
   saveHistory() {
     try {
+      this.pruneHistory();
       fs.mkdirSync(this.dataDir, { recursive: true });
       fs.writeFileSync(this.historyPath, JSON.stringify(this.history));
     } catch {
@@ -181,10 +324,14 @@ export class Monitor {
     this.tick();
     this.timer = setInterval(() => this.tick(), 15000);
     if (this.timer.unref) this.timer.unref();
+    // 每 10 分钟尝试把「上一个完整小时」聚合落盘（幂等，已落盘跳过）
+    this.aggTimer = setInterval(() => this.rollupPreviousHour(), 10 * 60 * 1000);
+    if (this.aggTimer.unref) this.aggTimer.unref();
   }
 
   stop() {
     if (this.timer) clearInterval(this.timer);
+    if (this.aggTimer) clearInterval(this.aggTimer);
   }
 
   async tick() {
@@ -322,13 +469,100 @@ export class Monitor {
     }
   }
 
-  // 分组状态快照：把渠道按 group 字段（逗号分隔）聚合，叠加倍率与探测统计
-  groupSnapshot() {
+  // 每分组近 60 条消费日志的缓存命中率与首字延迟（按窗口过滤）。
+  // 缓存率 = cache_tokens / prompt_tokens（token 加权，原始值不折扣）；
+  // 首 TOKEN = other.frt（真实请求首字延迟 ms）的窗口内平均。
+  // logs 表按 24h 滑动清理，窗口超出时返回 { outOfWindow: true }。
+  readCacheStats(windowSec) {
+    if (!this.dbPath) return {};
+    if (windowSec > 86400) return { outOfWindow: true };
+    let db;
+    try {
+      db = new DatabaseSync(this.dbPath, { readOnly: true });
+      db.exec('PRAGMA busy_timeout = 3000');
+      const cutoffSec = Math.floor((Date.now() - windowSec * 1000) / 1000);
+      const rows = db
+        .prepare(
+          `SELECT "group" AS grp, prompt_tokens AS pt, other
+           FROM logs WHERE type = 2 AND created_at >= ?
+           ORDER BY id DESC LIMIT 5000`
+        )
+        .all(cutoffSec);
+      const perGroup = new Map(); // grp -> [{pt, cache, frt}]
+      for (const r of rows) {
+        let cache = 0;
+        let frt = null;
+        try {
+          const o = JSON.parse(r.other || '{}');
+          const pub = o && typeof o === 'object' ? (o.public || o) : {};
+          cache = Number(pub.cache_tokens) || 0;
+          if (Number(pub.frt) > 0) frt = Number(pub.frt);
+        } catch {
+          /* ignore */
+        }
+        const g = String(r.grp || 'default');
+        if (!perGroup.has(g)) perGroup.set(g, []);
+        perGroup.get(g).push({ pt: Number(r.pt) || 0, cache, frt });
+      }
+      const stats = {};
+      for (const [g, list] of perGroup) {
+        const recent = list.slice(0, 60); // 已按 id 倒序，取最近 60 条
+        let ptSum = 0;
+        let cacheSum = 0;
+        let frtSum = 0;
+        let frtN = 0;
+        for (const it of recent) {
+          ptSum += it.pt;
+          cacheSum += Math.min(it.cache, it.pt > 0 ? it.pt : it.cache);
+          if (it.frt !== null) {
+            frtSum += it.frt;
+            frtN += 1;
+          }
+        }
+        stats[g] = {
+          cacheRate: ptSum > 0 ? Math.round((cacheSum / ptSum) * 1000) / 10 : null,
+          samples: recent.length,
+          firstTokenMs: frtN > 0 ? Math.round(frtSum / frtN) : null,
+          ptSum,
+          cacheSum,
+        };
+      }
+      // 全局合计（右上角整体缓存率）
+      let gPt = 0;
+      let gCache = 0;
+      for (const s of Object.values(stats)) {
+        if (s.ptSum) {
+          gPt += s.ptSum;
+          gCache += s.cacheSum;
+        }
+      }
+      stats.global = {
+        cacheRate: gPt > 0 ? Math.round((gCache / gPt) * 1000) / 10 : null,
+        samples: rows.length,
+      };
+      return stats;
+    } catch {
+      return {};
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  // 分组状态快照：把渠道按 group 字段（逗号分隔）聚合，叠加倍率与探测统计。
+  // windowKey: 90m/24h（原始样本）| 7d/30d（小时聚合；缓存率/首字降级为 null）
+  groupSnapshot(windowKey = '24h') {
+    const windowSec = WINDOWS[windowKey] || WINDOWS['24h'];
     const chans = this.snapshot().channels;
     const ratios = this.readGroupRatios() || {};
+    const cacheStats = this.readCacheStats(windowSec);
+    const cacheOutOfWindow = cacheStats.outOfWindow === true;
     const now = Date.now();
-    const hourAgo = now - 3600 * 1000;
-    const dayAgo = now - 24 * 3600 * 1000;
+    const winStart = now - windowSec * 1000;
+    const useAgg = windowSec > 86400;
 
     const map = new Map();
     const ensure = (g) => {
@@ -349,93 +583,155 @@ export class Monitor {
     // GroupRatio 里定义了但没有任何渠道挂载的分组也展示
     for (const g of Object.keys(ratios)) ensure(g);
 
-    const TEN_MIN = 10 * 60 * 1000;
+    const MIN = 60 * 1000;
     const groups = [...map.values()].map(({ name, channels, models }) => {
       const enabled = channels.filter((c) => c.status === 1);
-      const healthy = enabled.filter((c) => c.lastOk === true);
       const modelList = [...models].sort();
+      const vendor = vendorOfGroup(channels, modelList);
 
+      // ---- 探测统计：90m/24h 用原始样本；7d/30d 用小时聚合 ----
       let checks = 0;
       let okSum = 0;
       let msSum = 0;
       let msChecks = 0;
-      let checks1h = 0;
-      let ok1h = 0;
       let lastCheckAt = 0;
-      const buckets = new Map(); // 10min → { t, ok, total }
-      for (const c of channels) {
-        for (const s of c.samples) {
-          if (s.t < dayAgo) continue;
-          checks += 1;
-          if (s.ok) okSum += 1;
-          if (s.ok && typeof s.ms === 'number' && s.ms > 0) {
-            msSum += s.ms;
-            msChecks += 1;
+      // 近 19 次探测事件（60 秒粒度合并同轮多渠道；不管窗口，取最近的）
+      const events = []; // { t, okN, total, ms }
+      if (!useAgg) {
+        for (const c of channels) {
+          for (const s of c.samples) {
+            if (s.t < winStart) continue;
+            checks += 1;
+            if (s.ok) okSum += 1;
+            if (s.ok && typeof s.ms === 'number' && s.ms > 0) {
+              msSum += s.ms;
+              msChecks += 1;
+            }
+            if (s.t > lastCheckAt) lastCheckAt = s.t;
           }
-          if (s.t >= hourAgo) {
-            checks1h += 1;
-            if (s.ok) ok1h += 1;
-          }
-          if (s.t > lastCheckAt) lastCheckAt = s.t;
-          const bt = Math.floor(s.t / TEN_MIN) * TEN_MIN;
-          const b = buckets.get(bt) || { t: bt, ok: 0, total: 0 };
-          b.total += 1;
-          if (s.ok) b.ok += 1;
-          buckets.set(bt, b);
         }
+        // 事件合并：全样本按 60s 桶归并
+        const evMap = new Map();
+        for (const c of channels) {
+          for (const s of c.samples) {
+            const bt = Math.floor(s.t / MIN) * MIN;
+            const e = evMap.get(bt) || { t: bt, okN: 0, total: 0, msSum: 0, msN: 0 };
+            e.total += 1;
+            if (s.ok) {
+              e.okN += 1;
+              if (s.ms > 0) {
+                e.msSum += s.ms;
+                e.msN += 1;
+              }
+            }
+            evMap.set(bt, e);
+          }
+        }
+        const sorted = [...evMap.values()].sort((a, b) => b.t - a.t).slice(0, 19);
+        for (const e of sorted) {
+          events.push({
+            t: e.t,
+            okN: e.okN,
+            total: e.total,
+            ms: e.msN ? Math.round(e.msSum / e.msN) : null,
+          });
+        }
+        events.sort((a, b) => a.t - b.t);
+      } else {
+        // 聚合模式：窗口内小时桶累计
+        for (const a of this.agg) {
+          if (a.t < winStart) continue;
+          const e = a.groups?.[name];
+          if (!e) continue;
+          checks += e.total;
+          okSum += e.ok;
+          if (e.msN) {
+            msSum += e.ms;
+            msChecks += e.msN;
+          }
+        }
+        // 事件从聚合桶生成（每桶一个事件，倒序取 19）
+        const aggEvents = this.agg
+          .filter((a) => a.t >= winStart && a.groups?.[name])
+          .sort((a, b) => b.t - a.t)
+          .slice(0, 19)
+          .map((a) => {
+            const e = a.groups[name];
+            return {
+              t: a.t,
+              okN: e.ok,
+              total: e.total,
+              ms: e.msN ? Math.round(e.ms / e.msN) : null,
+            };
+          });
+        events.push(...aggEvents.reverse());
       }
 
+      const uptime = checks ? Math.round((okSum / checks) * 1000) / 10 : null;
+      // 状态徽章口径：可用率 ≥70% 健康（绿）/ ≥30% 需关注（黄）/ <30% 异常（红）
       let state = 'unknown';
       if (!channels.length) state = 'empty';
       else if (!enabled.length) state = 'disabled';
-      else if (healthy.length > 0) state = 'ok';
-      else if (enabled.some((c) => c.lastOk === false)) state = 'down';
+      else if (uptime === null) state = 'unknown';
+      else if (uptime >= 70) state = 'ok';
+      else if (uptime >= 30) state = 'warn';
+      else state = 'down';
 
       const ratioRaw = ratios[name];
       const ratio = typeof ratioRaw === 'number' ? ratioRaw : Number.isFinite(Number(ratioRaw)) ? Number(ratioRaw) : null;
+      const cs = cacheStats[name];
 
       return {
         name,
+        vendor,
         ratio,
         state,
         channelTotal: channels.length,
         channelEnabled: enabled.length,
-        channelHealthy: healthy.length,
+        channelHealthy: enabled.filter((c) => c.lastOk === true).length,
         modelCount: modelList.length,
         models: modelList,
-        uptime24h: checks ? Math.round((okSum / checks) * 1000) / 10 : null,
-        avgMs24h: msChecks ? Math.round(msSum / msChecks) : null,
-        success1h: checks1h ? Math.round((ok1h / checks1h) * 1000) / 10 : null,
-        checks24h: checks,
+        uptime,
+        avgMs: msChecks ? Math.round(msSum / msChecks) : null,
+        firstTokenMs: cacheOutOfWindow ? null : cs?.firstTokenMs ?? null,
+        cacheRate: cacheOutOfWindow ? null : cs?.cacheRate ?? null,
+        cacheSamples: cs?.samples ?? 0,
+        cacheOutOfWindow,
+        checks,
         lastCheckAt: lastCheckAt || null,
-        trend: [...buckets.values()].sort((a, b) => a.t - b.t),
+        recent: events,
       };
     });
     groups.sort((a, b) => {
-      const rank = { ok: 0, unknown: 1, down: 2, disabled: 3, empty: 4 };
+      const rank = { ok: 0, warn: 1, down: 2, unknown: 3, disabled: 4, empty: 5 };
       return (rank[a.state] ?? 9) - (rank[b.state] ?? 9) || a.name.localeCompare(b.name);
     });
 
     let gChecks = 0;
     let gOk = 0;
     for (const g of groups) {
-      if (g.uptime24h !== null && g.checks24h) {
-        gChecks += g.checks24h;
-        gOk += (g.uptime24h / 100) * g.checks24h;
+      if (g.uptime !== null && g.checks) {
+        gChecks += g.checks;
+        gOk += (g.uptime / 100) * g.checks;
       }
     }
     return {
       updatedAt: now,
+      windowKey,
+      windowSec,
       dbPath: this.dbPath || null,
       dbError: this.dbError,
       intervalSec: this.config.intervalSec || 180,
       groups,
       overall: {
         total: groups.length,
-        ok: groups.filter((g) => g.state === 'ok').length,
+        healthy: groups.filter((g) => g.state === 'ok').length,
+        warn: groups.filter((g) => g.state === 'warn').length,
         down: groups.filter((g) => g.state === 'down').length,
-        disabled: groups.filter((g) => g.state === 'disabled' || g.state === 'empty').length,
-        uptime24h: gChecks ? Math.round((gOk / gChecks) * 1000) / 10 : null,
+        uptime: gChecks ? Math.round((gOk / gChecks) * 1000) / 10 : null,
+        cacheRate: cacheStats.global?.cacheRate ?? null,
+        cacheSamples: cacheStats.global?.samples ?? 0,
+        cacheOutOfWindow,
       },
     };
   }

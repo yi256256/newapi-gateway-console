@@ -1,13 +1,14 @@
 diff --git a/constant/context_key.go b/constant/context_key.go
-index a8c07db..026b90c 100644
+index a8c07db..ddeb159 100644
 --- a/constant/context_key.go
 +++ b/constant/context_key.go
-@@ -21,6 +21,8 @@ const (
+@@ -21,6 +21,9 @@ const (
  	ContextKeyTokenModelLimit        ContextKey = "token_model_limit"
  	ContextKeyTokenCrossGroupRetry   ContextKey = "token_cross_group_retry"
  	ContextKeyTokenAutoGroups        ContextKey = "token_auto_groups"
 +	ContextKeyTokenDegradedGroups    ContextKey = "token_degraded_groups"
 +	ContextKeyTokenAutoFallback      ContextKey = "token_auto_fallback"
++	ContextKeyTokenAutoGroupStrategy ContextKey = "token_auto_group_strategy"
  
  	/* channel related keys */
  	ContextKeyChannelId                ContextKey = "channel_id"
@@ -96,7 +97,7 @@ index c6156ce..c40768d 100644
  		decision := service.DecideRelayRetry(c, newAPIError, common.RetryTimes-retryParam.GetRetry())
  		service.RecordPolicyFailure(c, channel.Id, newAPIError, decision)
 diff --git a/controller/token.go b/controller/token.go
-index 13233aa..3b05d46 100644
+index 13233aa..5d700f7 100644
 --- a/controller/token.go
 +++ b/controller/token.go
 @@ -42,6 +42,9 @@ type tokenRequest struct {
@@ -162,15 +163,24 @@ index 13233aa..3b05d46 100644
  func GetTokenAutoGroups(c *gin.Context) {
  	userGroup, err := getTokenRequestUserGroup(c)
  	if err != nil {
-@@ -460,6 +500,7 @@ func UpdateToken(c *gin.Context) {
+@@ -362,6 +402,7 @@ func AddToken(c *gin.Context) {
+ 		Group:              token.Group,
+ 		CrossGroupRetry:    token.CrossGroupRetry,
+ 		AutoGroups:         token.AutoGroups,
++		AutoGroupStrategy:  service.NormalizeAutoGroupStrategy(token.AutoGroupStrategy),
+ 	}
+ 	cleanToken.AllowUserQuotaQuery = request.AllowUserQuotaQuery == nil || *request.AllowUserQuotaQuery
+ 	err = cleanToken.Insert()
+@@ -460,6 +501,8 @@ func UpdateToken(c *gin.Context) {
  			cleanToken.AllowUserQuotaQuery = *request.AllowUserQuotaQuery
  		}
  		cleanToken.Group = token.Group
 +		cleanToken.AutoFallback = token.AutoFallback
++		cleanToken.AutoGroupStrategy = service.NormalizeAutoGroupStrategy(token.AutoGroupStrategy)
  		cleanToken.CrossGroupRetry = token.CrossGroupRetry
  		if token.Group != "auto" {
  			cleanToken.CrossGroupRetry = false
-@@ -475,6 +516,10 @@ func UpdateToken(c *gin.Context) {
+@@ -475,6 +518,10 @@ func UpdateToken(c *gin.Context) {
  		common.ApiError(c, err)
  		return
  	}
@@ -181,23 +191,26 @@ index 13233aa..3b05d46 100644
  	params["name"] = cleanToken.Name
  	if statusOnly != "" {
  		params["from"], params["to"] = previous.Status, cleanToken.Status
-@@ -494,6 +539,7 @@ func UpdateToken(c *gin.Context) {
+@@ -494,6 +541,8 @@ func UpdateToken(c *gin.Context) {
  				(previous.AllowIps != nil && cleanToken.AllowIps != nil && *previous.AllowIps != *cleanToken.AllowIps)},
  			{"allow_user_quota_query", previous.AllowUserQuotaQuery != cleanToken.AllowUserQuotaQuery},
  			{"group", previous.Group != cleanToken.Group},
 +			{"auto_fallback", previous.AutoFallback != cleanToken.AutoFallback},
++			{"auto_group_strategy", previous.AutoGroupStrategy != cleanToken.AutoGroupStrategy},
  			{"cross_group_retry", previous.CrossGroupRetry != cleanToken.CrossGroupRetry},
  			{"auto_groups", previous.AutoGroups != cleanToken.AutoGroups},
  		} {
 diff --git a/middleware/auth.go b/middleware/auth.go
-index 53bcf34..468dbfd 100644
+index 53bcf34..4e16d5b 100644
 --- a/middleware/auth.go
 +++ b/middleware/auth.go
-@@ -711,6 +711,13 @@ func SetupContextForToken(c *gin.Context, token *model.Token, parts ...string) e
+@@ -711,6 +711,15 @@ func SetupContextForToken(c *gin.Context, token *model.Token, parts ...string) e
  			common.SetContextKey(c, constant.ContextKeyTokenAutoGroups, autoGroups)
  		}
  	}
 +	common.SetContextKey(c, constant.ContextKeyTokenAutoFallback, token.AutoFallback)
++	// 智能分组候选链排序策略（ratio/price/cache），路由排序会用到
++	common.SetContextKey(c, constant.ContextKeyTokenAutoGroupStrategy, token.GetAutoGroupStrategy())
 +	// 因连续上游故障被降级的分组，路由时会被跳过
 +	if token.DegradedGroups != "" {
 +		if degradedGroups, err := token.GetDegradedGroups(); err == nil && len(degradedGroups) > 0 {
@@ -208,25 +221,40 @@ index 53bcf34..468dbfd 100644
  		if model.IsAdmin(token.UserId) {
  			id, err := strconv.Atoi(parts[1])
 diff --git a/model/token.go b/model/token.go
-index 3e5f6b5..d4ae0b3 100644
+index 3e5f6b5..7b5d9f4 100644
 --- a/model/token.go
 +++ b/model/token.go
-@@ -29,6 +29,11 @@ type Token struct {
+@@ -29,6 +29,16 @@ type Token struct {
  	Group              string         `json:"group" gorm:"default:''"`
  	CrossGroupRetry    bool           `json:"cross_group_retry"` // 跨分组重试，仅auto分组有效
  	AutoGroups         string         `json:"-" gorm:"type:text"`
 +	// AutoFallback 候选分组全部降级时，是否允许回落到其它可用分组
 +	AutoFallback bool `json:"auto_fallback" gorm:"default:true"`
++	// AutoGroupStrategy 智能分组候选链的排序策略：
++	// ratio  按用户视角分组倍率升序（默认，最便宜优先）
++	// price  按分组原始倍率（GroupRatio）升序
++	// cache  按分组近 60 次请求的缓存命中率降序（命中率高的优先）
++	AutoGroupStrategy string `json:"auto_group_strategy" gorm:"default:'ratio'"`
 +	// DegradedGroups 记录因连续上游故障被自动降级的分组（JSON 数组），
 +	// 仅在 auto 分组下生效；不会自动恢复，需用户手动重置。
 +	DegradedGroups string         `json:"-" gorm:"type:text"`
  	DeletedAt          gorm.DeletedAt `gorm:"index"`
  	// 允许用此令牌查询所属用户的额度；新建令牌默认开启，已有令牌升级后保持关闭
  	AllowUserQuotaQuery bool   `json:"allow_user_quota_query"`
-@@ -60,6 +65,46 @@ func (token *Token) SetAutoGroups(groups []string) error {
+@@ -60,6 +70,56 @@ func (token *Token) SetAutoGroups(groups []string) error {
  	return nil
  }
  
++// GetAutoGroupStrategy 返回候选链排序策略，空值/非法值回落 ratio
++func (token *Token) GetAutoGroupStrategy() string {
++	switch token.AutoGroupStrategy {
++	case "price", "cache":
++		return token.AutoGroupStrategy
++	default:
++		return "ratio"
++	}
++}
++
 +// GetDegradedGroups 返回该令牌被自动降级的分组列表
 +func (token *Token) GetDegradedGroups() ([]string, error) {
 +	if token.DegradedGroups == "" {
@@ -270,11 +298,20 @@ index 3e5f6b5..d4ae0b3 100644
  func (token *Token) Clean() {
  	token.Key = ""
  }
+@@ -318,7 +378,7 @@ func (token *Token) Update() (err error) {
+ 	}
+ 	return DB.Model(token).Select("name", "status", "expired_time", "remain_quota", "unlimited_quota",
+ 		"model_limits_enabled", "model_limits", "allow_ips", "group", "cross_group_retry", "auto_groups",
+-		"allow_user_quota_query").Updates(token).Error
++		"allow_user_quota_query", "auto_fallback", "auto_group_strategy").Updates(token).Error
+ }
+ 
+ func (token *Token) SelectUpdate() (err error) {
 diff --git a/router/api-router.go b/router/api-router.go
-index 46195c2..e1dc387 100644
+index 46195c2..a388765 100644
 --- a/router/api-router.go
 +++ b/router/api-router.go
-@@ -39,8 +39,26 @@ func SetApiRouter(router *gin.Engine) {
+@@ -39,8 +39,29 @@ func SetApiRouter(router *gin.Engine) {
  		perfMetricsRoute := apiRouter.Group("/perf-metrics")
  		perfMetricsRoute.Use(middleware.DisableCache(), middleware.HeaderNavModulePublicOrUserAuth("pricing"))
  		{
@@ -291,6 +328,9 @@ index 46195c2..e1dc387 100644
 +		{
 +			gatewayRouter.GET("/status", controller.GatewayPortalProxy)
 +			gatewayRouter.GET("/groups", controller.GatewayPortalProxy)
++			gatewayRouter.GET("/probe-history", controller.GatewayPortalProxy)
++			// 探测模型选择与页面同级权限：所有登录用户可设置（组级 UserAuth）
++			gatewayRouter.POST("/group-model", controller.GatewayPortalProxy)
 +			gatewayRouter.POST("/status/probe/:id", controller.GatewayPortalProxy)
 +			gatewayRouter.GET("/bank", controller.GatewayPortalProxy)
 +			gatewayRouter.POST("/probe/run", controller.GatewayPortalProxy)
@@ -303,7 +343,7 @@ index 46195c2..e1dc387 100644
  		}
  		apiRouter.GET("/rankings", middleware.HeaderNavModuleAuth("rankings"), controller.GetRankings)
  		apiRouter.GET("/verification", middleware.EmailVerificationRateLimit(), middleware.TurnstileCheck(), controller.SendEmailVerification)
-@@ -296,6 +314,7 @@ func SetApiRouter(router *gin.Engine) {
+@@ -296,6 +317,7 @@ func SetApiRouter(router *gin.Engine) {
  			tokenRoute.GET("/", controller.GetAllTokens)
  			tokenRoute.GET("/search", middleware.SearchRateLimit(), controller.SearchTokens)
  			tokenRoute.GET("/auto-groups", controller.GetTokenAutoGroups)
@@ -334,7 +374,7 @@ index a28b255..5ed4cc7 100644
  							selectGroup = g
  							common.SetContextKey(c, constant.ContextKeyAutoGroup, g)
 diff --git a/service/group.go b/service/group.go
-index 2a1a649..21b8356 100644
+index 2a1a649..4f68075 100644
 --- a/service/group.go
 +++ b/service/group.go
 @@ -1,6 +1,7 @@
@@ -366,7 +406,7 @@ index 2a1a649..21b8356 100644
  		if !IsUserSelectableGroup(userGroup, group) {
  			continue
  		}
-@@ -65,9 +71,68 @@ func GetUserAutoGroup(userGroup string) []string {
+@@ -65,9 +71,131 @@ func GetUserAutoGroup(userGroup string) []string {
  			continue
  		}
  		seen[group] = struct{}{}
@@ -390,6 +430,70 @@ index 2a1a649..21b8356 100644
 +	})
 +}
 +
++// 智能分组候选链排序策略
++const (
++	AutoGroupStrategyRatio = "ratio" // 用户视角分组倍率升序（默认）
++	AutoGroupStrategyPrice = "price" // 分组原始倍率（GroupRatio）升序
++	AutoGroupStrategyCache = "cache" // 分组缓存命中率降序
++)
++
++// NormalizeAutoGroupStrategy 校验策略值，非法回落 ratio
++func NormalizeAutoGroupStrategy(strategy string) string {
++	switch strategy {
++	case AutoGroupStrategyPrice, AutoGroupStrategyCache:
++		return strategy
++	default:
++		return AutoGroupStrategyRatio
++	}
++}
++
++// sortGroupsByRawRatio 按分组原始倍率（GroupRatio，不乘用户分组映射）升序。
++// 与 ratio 策略的差异：ratio 是用户视角倍率（可能被 GroupGroupRatio 重映射），
++// price 恒用分组自身倍率，适合「同分组链下哪个分组标价低走哪个」的诉求。
++func sortGroupsByRawRatio(groups []string) {
++	sort.SliceStable(groups, func(i, j int) bool {
++		ri := ratio_setting.GetGroupRatio(groups[i])
++		rj := ratio_setting.GetGroupRatio(groups[j])
++		if ri != rj {
++			return ri < rj
++		}
++		return groups[i] < groups[j]
++	})
++}
++
++// sortGroupsByCacheRate 按分组近 60 次请求的缓存命中率降序。
++// 命中率高的分组承接流量，减少重复上下文的缓存重建开销；
++// 无缓存数据的分组排后面（保持按名称稳定排序）。
++func sortGroupsByCacheRate(groups []string) {
++	stats := GetGroupCacheStats()
++	rateOf := func(group string) float64 {
++		if stats == nil {
++			return -1
++		}
++		return stats[group].CacheRate
++	}
++	sort.SliceStable(groups, func(i, j int) bool {
++		ri, rj := rateOf(groups[i]), rateOf(groups[j])
++		if ri != rj {
++			return ri > rj // 降序：命中率高的优先
++		}
++		return groups[i] < groups[j]
++	})
++}
++
++// SortGroupsForStrategy 按指定策略排序候选分组链。
++func SortGroupsForStrategy(userGroup string, groups []string, strategy string) {
++	switch NormalizeAutoGroupStrategy(strategy) {
++	case AutoGroupStrategyPrice:
++		sortGroupsByRawRatio(groups)
++	case AutoGroupStrategyCache:
++		sortGroupsByCacheRate(groups)
++	default:
++		SortGroupsByRatio(userGroup, groups)
+ 	}
+-	return autoGroups
++}
++
 +// FilterDegradedAutoGroups 从候选分组中剔除已被自动降级的分组。
 +// 若全部候选都被降级，则回退为完整候选集，避免令牌彻底不可用。
 +func FilterDegradedAutoGroups(c *gin.Context, groups []string) []string {
@@ -407,8 +511,7 @@ index 2a1a649..21b8356 100644
 +	bad := make(map[string]struct{}, len(degraded))
 +	for _, g := range degraded {
 +		bad[g] = struct{}{}
- 	}
--	return autoGroups
++	}
 +	kept := make([]string, 0, len(groups))
 +	for _, g := range groups {
 +		if _, hit := bad[g]; hit {
@@ -437,14 +540,30 @@ index 2a1a649..21b8356 100644
  }
  
  // FilterUserTokenAutoGroups applies current permissions before the current
-@@ -104,7 +169,16 @@ func GetRequestAutoGroups(c *gin.Context, userGroup string) []string {
+@@ -97,14 +225,31 @@ func FilterUserTokenAutoGroups(userGroup string, groups []string) []string {
+ // global Auto list; a present (even empty) value is an explicit token snapshot.
+ func GetRequestAutoGroups(c *gin.Context, userGroup string) []string {
+ 	value, ok := common.GetContextKey(c, constant.ContextKeyTokenAutoGroups)
++	strategy := AutoGroupStrategyRatio
++	if v, okS := common.GetContextKey(c, constant.ContextKeyTokenAutoGroupStrategy); okS {
++		if s, okS2 := v.(string); okS2 {
++			strategy = NormalizeAutoGroupStrategy(s)
++		}
++	}
+ 	if !ok {
+-		return GetUserAutoGroup(userGroup)
++		groups := GetUserAutoGroup(userGroup)
++		SortGroupsForStrategy(userGroup, groups, strategy)
++		return groups
+ 	}
+ 	groups, ok := value.([]string)
  	if !ok {
  		return []string{}
  	}
 -	return FilterUserTokenAutoGroups(userGroup, groups)
 +	filtered := FilterUserTokenAutoGroups(userGroup, groups)
-+	// 候选链按倍率从低到高排序，最便宜的分组优先承接流量
-+	SortGroupsByRatio(userGroup, filtered)
++	// 候选链按令牌选择的策略排序（默认倍率从低到高，最便宜的分组优先承接流量）
++	SortGroupsForStrategy(userGroup, filtered, strategy)
 +	return filtered
 +}
 +
@@ -455,6 +574,102 @@ index 2a1a649..21b8356 100644
  }
  
  // GetGroupsEnabledModels 按 groups 顺序获取各分组启用的模型并去重
+diff --git a/service/group_cache_stats.go b/service/group_cache_stats.go
+new file mode 100644
+index 0000000..4b35f38
+--- /dev/null
++++ b/service/group_cache_stats.go
+@@ -0,0 +1,90 @@
++package service
++
++import (
++	"sync"
++	"time"
++
++	"github.com/QuantumNous/new-api/common"
++	"github.com/QuantumNous/new-api/model"
++)
++
++// GroupCacheEntry 单个分组的缓存命中率统计。
++// 口径：该分组最近 60 条消费日志中，缓存读 tokens（other.cache_tokens）
++// 占总提示 tokens（prompt_tokens）的比例，按 token 加权。
++type GroupCacheEntry struct {
++	CacheRate float64 // 0-100，无数据时为 -1
++	Samples   int
++}
++
++type groupCacheSnapshot struct {
++	entries   map[string]GroupCacheEntry
++	fetchedAt time.Time
++}
++
++var (
++	groupCacheMu     sync.RWMutex
++	groupCacheData   *groupCacheSnapshot
++	groupCacheTTL    = 60 * time.Second
++	groupCacheWindow = 60 // 每分组取最近多少条消费日志
++)
++
++// GetGroupCacheStats 返回全部分组的缓存命中率快照（60s 内存缓存）。
++// 查询失败返回 nil，调用方应退化为「无数据」排序。
++func GetGroupCacheStats() map[string]GroupCacheEntry {
++	groupCacheMu.RLock()
++	if groupCacheData != nil && time.Since(groupCacheData.fetchedAt) < groupCacheTTL {
++		defer groupCacheMu.RUnlock()
++		return groupCacheData.entries
++	}
++	groupCacheMu.RUnlock()
++
++	entries := queryGroupCacheStats()
++	groupCacheMu.Lock()
++	defer groupCacheMu.Unlock()
++	groupCacheData = &groupCacheSnapshot{entries: entries, fetchedAt: time.Now()}
++	return groupCacheData.entries
++}
++
++func queryGroupCacheStats() map[string]GroupCacheEntry {
++	if model.DB == nil {
++		return map[string]GroupCacheEntry{}
++	}
++	// public 字段平铺在 other JSON 顶层（LogOther.toMap 把 public 展开为顶层键）。
++	// 窗口函数保证每个分组只取最近 N 条消费日志（与探测门户口径一致）。
++	rows, err := model.DB.Raw(
++		`SELECT grp, SUM(cache_tokens), SUM(prompt_tokens), COUNT(*) FROM (
++			SELECT "group" AS grp,
++			       CAST(COALESCE(json_extract(other, '$.cache_tokens'), 0) AS INTEGER) AS cache_tokens,
++			       prompt_tokens,
++			       ROW_NUMBER() OVER (PARTITION BY "group" ORDER BY id DESC) AS rn
++			FROM logs
++			WHERE type = 2
++		) WHERE rn <= ? GROUP BY grp`, groupCacheWindow).Rows()
++	if err != nil {
++		common.SysError("failed to query group cache stats: " + err.Error())
++		return map[string]GroupCacheEntry{}
++	}
++	defer rows.Close()
++
++	result := map[string]GroupCacheEntry{}
++	for rows.Next() {
++		var grp string
++		var cacheSum, ptSum, cnt int64
++		if err := rows.Scan(&grp, &cacheSum, &ptSum, &cnt); err != nil {
++			continue
++		}
++		entry := GroupCacheEntry{CacheRate: -1, Samples: int(cnt)}
++		if ptSum > 0 {
++			entry.CacheRate = float64(cacheSum) / float64(ptSum) * 100
++		}
++		result[grp] = entry
++	}
++	return result
++}
++
++// InvalidateGroupCacheStats 清空缓存率快照（测试或手动刷新用）。
++func InvalidateGroupCacheStats() {
++	groupCacheMu.Lock()
++	defer groupCacheMu.Unlock()
++	groupCacheData = nil
++}
 diff --git a/service/group_health.go b/service/group_health.go
 new file mode 100644
 index 0000000..a7b5c6d
@@ -657,71 +872,236 @@ index 15e7961..3343226 100644
      "postcss": "8.5.15",
 diff --git a/web/src/features/gateway-status/api.ts b/web/src/features/gateway-status/api.ts
 new file mode 100644
-index 0000000..a642151
+index 0000000..dd6f72c
 --- /dev/null
 +++ b/web/src/features/gateway-status/api.ts
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,137 @@
 +import { api } from '@/lib/http-client'
 +
-+export type GroupTrendPoint = {
++export type WindowKey = '1h' | '6h' | '12h' | '24h'
++
++export type ProbeReportItem = {
++  index: number
++  title: string
++  status: string
++  factor: number
++  latency: number
++  evidence: string
++}
++
++// 单轮 19 针探测记录（定时任务留存，24h 滑动窗口）
++export type ProbeRound = {
++  group: string
 +  t: number
-+  ok: number
++  mode: string
++  baseUrl: string
++  model: string
++  error?: string
++  summary: {
++    score: number
++    grade: string
++    passed: number
++    warned: number
++    failed: number
++    total: number
++  } | null
++  items: ProbeReportItem[]
++}
++
++// 分组近 N 次探测事件（60 秒粒度合并同轮多渠道）
++export type GroupProbeEvent = {
++  t: number
++  okN: number
 +  total: number
++  ms: number | null
 +}
 +
 +export type GroupItem = {
 +  name: string
++  vendor: string
 +  ratio: number | null
-+  state: 'ok' | 'down' | 'unknown' | 'disabled' | 'empty'
++  state: 'ok' | 'warn' | 'down' | 'unknown' | 'disabled' | 'empty'
 +  channelTotal: number
 +  channelEnabled: number
 +  channelHealthy: number
 +  modelCount: number
 +  models: string[]
-+  uptime24h: number | null
-+  avgMs24h: number | null
-+  success1h: number | null
-+  checks24h: number
++  uptime: number | null
++  avgMs: number | null
++  firstTokenMs: number | null
++  cacheRate: number | null
++  cacheSamples: number
++  cacheOutOfWindow: boolean
++  checks: number
 +  lastCheckAt: number | null
-+  trend: GroupTrendPoint[]
++  recent: GroupProbeEvent[]
++  // 该分组当前生效的探测模型（定时 19 针用）
++  probeModel?: string | null
 +}
 +
 +export type GroupStatus = {
 +  ok: boolean
 +  updatedAt: number
++  windowKey: WindowKey
++  windowSec: number
 +  dbPath: string | null
 +  dbError: string | null
 +  intervalSec: number
 +  groups: GroupItem[]
++  // 每分组最近一轮定时 19 针探测摘要（无配置时为空对象）
++  probeReports: Record<string, ProbeRound>
++  // 当前生效的探测模型（定时 19 针）
++  probeModel: string | null
 +  overall: {
 +    total: number
-+    ok: number
++    healthy: number
++    warn: number
 +    down: number
-+    disabled: number
-+    uptime24h: number | null
++    uptime: number | null
++    cacheRate: number | null
++    cacheSamples: number
++    cacheOutOfWindow: boolean
 +  }
 +}
 +
-+export async function getGroupStatus(): Promise<GroupStatus> {
-+  const res = await api.get('/api/gateway/groups')
++// 定时 19 针探测调度配置（管理员）
++export type ProbeSchedulerConfig = {
++  enabled: boolean
++  intervalMin: number
++  mode: 'full' | 'quick'
++  model?: string
++  groups: Array<{
++    group: string
++    baseUrl: string
++    apiKey: string
++    model: string
++  }>
++}
++
++export async function getGroupStatus(windowKey: WindowKey): Promise<GroupStatus> {
++  const res = await api.get(`/api/gateway/groups?window=${windowKey}`)
 +  return res.data as GroupStatus
++}
++
++export async function getProbeHistory(): Promise<{ ok: boolean; rounds: ProbeRound[] }> {
++  const res = await api.get('/api/gateway/probe-history')
++  return res.data as { ok: boolean; rounds: ProbeRound[] }
++}
++
++export async function getPortalConfig(): Promise<{
++  ok: boolean
++  config: { probeScheduler?: ProbeSchedulerConfig } & Record<string, unknown>
++}> {
++  const res = await api.get('/api/gateway/config')
++  return res.data as {
++    ok: boolean
++    config: { probeScheduler?: ProbeSchedulerConfig } & Record<string, unknown>
++  }
++}
++
++export async function saveGroupModel(
++  group: string,
++  model: string
++): Promise<{ ok: boolean; group: string; model: string | null }> {
++  const res = await api.post('/api/gateway/group-model', { group, model })
++  return res.data as { ok: boolean; group: string; model: string | null }
++}
++
++export async function savePortalConfig(cfg: {
++  probeScheduler?: ProbeSchedulerConfig
++}): Promise<{ ok: boolean; config: Record<string, unknown> }> {
++  const res = await api.post('/api/gateway/config', cfg)
++  return res.data as { ok: boolean; config: Record<string, unknown> }
 +}
 diff --git a/web/src/features/gateway-status/index.tsx b/web/src/features/gateway-status/index.tsx
 new file mode 100644
-index 0000000..63b9a1c
+index 0000000..901d6a7
 --- /dev/null
 +++ b/web/src/features/gateway-status/index.tsx
-@@ -0,0 +1,369 @@
+@@ -0,0 +1,890 @@
 +import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-+import { Activity, ChevronDown, RefreshCw } from 'lucide-react'
++import { Activity, ChevronDown, FlaskConical, RefreshCw, Settings2 } from 'lucide-react'
 +
 +import { SectionPageLayout } from '@/components/layout'
 +import { Badge } from '@/components/ui/badge'
 +import { Button } from '@/components/ui/button'
 +import { Card, CardContent } from '@/components/ui/card'
++import {
++  Dialog,
++  DialogContent,
++  DialogFooter,
++  DialogHeader,
++  DialogTitle,
++} from '@/components/ui/dialog'
++import { Input } from '@/components/ui/input'
++import { Switch } from '@/components/ui/switch'
++import { cn } from '@/lib/utils'
++import { useAuthStore } from '@/stores/auth-store'
++import { ROLE } from '@/lib/roles'
 +
-+import { getGroupStatus } from './api'
-+import type { GroupItem, GroupStatus, GroupTrendPoint } from './api'
++import {
++  getGroupStatus,
++  getProbeHistory,
++  savePortalConfig,
++  getPortalConfig,
++  saveGroupModel,
++} from './api'
++import type {
++  GroupItem,
++  GroupProbeEvent,
++  GroupStatus,
++  ProbeRound,
++  ProbeSchedulerConfig,
++  WindowKey,
++} from './api'
++
++const WINDOW_TABS: Array<{ key: WindowKey; label: string }> = [
++  { key: '1h', label: '1h' },
++  { key: '6h', label: '6h' },
++  { key: '12h', label: '12h' },
++  { key: '24h', label: '24h' },
++]
++
++// 可用率阈值：≥70% 绿 / ≥30% 黄 / <30% 红
++function uptimeColor(pct: number | null) {
++  if (pct === null) return 'text-muted-foreground'
++  if (pct >= 70) return 'text-emerald-500'
++  if (pct >= 30) return 'text-amber-500'
++  return 'text-destructive'
++}
++
++// 首 TOKEN 阈值：<10s 绿 / 10–20s 黄 / ≥20s 红
++function ftColor(ms: number | null) {
++  if (ms === null) return 'text-muted-foreground'
++  if (ms < 10000) return 'text-emerald-500'
++  if (ms < 20000) return 'text-amber-500'
++  return 'text-destructive'
++}
++
++// 厂商角标（字母圆标 + 配色）
++const VENDOR_META: Record<string, { letter: string; cls: string }> = {
++  OpenAI: { letter: 'AI', cls: 'bg-emerald-500/15 text-emerald-500' },
++  Anthropic: { letter: '❋', cls: 'bg-orange-400/15 text-orange-300' },
++  xAI: { letter: '𝕏', cls: 'bg-slate-400/15 text-slate-300' },
++  Google: { letter: 'G', cls: 'bg-sky-500/15 text-sky-400' },
++  DeepSeek: { letter: 'DS', cls: 'bg-indigo-500/15 text-indigo-400' },
++  Zhipu: { letter: '智', cls: 'bg-blue-500/15 text-blue-400' },
++  Moonshot: { letter: 'K', cls: 'bg-violet-500/15 text-violet-400' },
++  Qwen: { letter: 'Q', cls: 'bg-fuchsia-500/15 text-fuchsia-400' },
++  ByteDance: { letter: '豆', cls: 'bg-cyan-500/15 text-cyan-400' },
++  MiniMax: { letter: 'M', cls: 'bg-rose-500/15 text-rose-400' },
++  Meta: { letter: 'L', cls: 'bg-teal-500/15 text-teal-400' },
++  Mistral: { letter: 'Mi', cls: 'bg-amber-500/15 text-amber-400' },
++  Custom: { letter: 'C', cls: 'bg-muted text-muted-foreground' },
++  其它: { letter: '·', cls: 'bg-muted text-muted-foreground' },
++}
++
++function fmtClock(ts: number | null) {
++  if (!ts) return '从未'
++  const d = new Date(ts)
++  const p = (n: number) => String(n).padStart(2, '0')
++  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
++}
 +
 +function fmtAgo(ts: number | null) {
 +  if (!ts) return '从未'
@@ -732,77 +1112,56 @@ index 0000000..63b9a1c
 +  return `${Math.floor(s / 86400)} 天前`
 +}
 +
-+function rateTone(pct: number | null) {
-+  if (pct === null) return { ring: 'stroke-muted-foreground/30', text: 'text-muted-foreground' }
-+  if (pct >= 90) return { ring: 'stroke-emerald-500', text: 'text-emerald-600 dark:text-emerald-400' }
-+  if (pct >= 70) return { ring: 'stroke-amber-500', text: 'text-amber-600 dark:text-amber-400' }
-+  return { ring: 'stroke-destructive', text: 'text-destructive' }
-+}
-+
-+// 圆环指标（对应参考图的 1h 缓存命中 / 成功率 / TPS 三个圆环位置）
-+function Donut({ label, value }: { label: string; value: number | null }) {
-+  const pct = value === null ? 0 : Math.max(0, Math.min(100, value))
-+  const r = 20
-+  const c = 2 * Math.PI * r
-+  const tone = rateTone(value)
++// 数据格（缓存率 / 可用率 / 首 TOKEN）
++function StatCell({
++  label,
++  value,
++  sub,
++  tone,
++}: {
++  label: string
++  value: string
++  sub?: string
++  tone?: string
++}) {
 +  return (
-+    <div className='flex flex-col items-center gap-1'>
-+      <div className='relative size-14'>
-+        <svg viewBox='0 0 52 52' className='size-14 -rotate-90'>
-+          <circle cx='26' cy='26' r={r} className='stroke-muted' strokeWidth='5' fill='none' />
-+          <circle
-+            cx='26'
-+            cy='26'
-+            r={r}
-+            className={tone.ring}
-+            strokeWidth='5'
-+            fill='none'
-+            strokeLinecap='round'
-+            strokeDasharray={`${(c * pct) / 100} ${c}`}
-+          />
-+        </svg>
-+        <span
-+          className={`absolute inset-0 flex items-center justify-center text-[11px] font-bold tabular-nums ${tone.text}`}
-+        >
-+          {value === null ? '—' : `${Math.round(value)}%`}
-+        </span>
++    <div className='bg-muted/40 flex-1 rounded-lg px-3 py-2'>
++      <div className='text-muted-foreground text-[10px]'>{label}</div>
++      <div className={cn('mt-0.5 text-xl font-bold tabular-nums', tone || 'text-foreground')}>
++        {value}
 +      </div>
-+      <span className='text-muted-foreground text-[10px] leading-none'>{label}</span>
++      {sub ? <div className='text-muted-foreground text-[10px]'>{sub}</div> : null}
 +    </div>
 +  )
 +}
 +
-+// 分组聚合趋势：每 10 分钟桶的成功率柱状图
-+function TrendChart({ trend }: { trend: GroupTrendPoint[] }) {
-+  const arr = trend.slice(-72)
-+  if (!arr.length) {
-+    return (
-+      <div className='text-muted-foreground flex h-10 items-center justify-center text-xs'>
-+        暂无探测数据
-+      </div>
-+    )
-+  }
++// 近 19 次探测条状图（PAST → NOW；绿=全部成功 黄=部分成功 红=全失败）
++function EventBars({ events }: { events: GroupProbeEvent[] }) {
++  const arr = events.slice(-19)
 +  return (
-+    <div className='flex h-10 items-end gap-[2px]'>
-+      {arr.map((p) => {
-+        const rate = p.total ? (p.ok / p.total) * 100 : 0
-+        const cls =
-+          p.ok === 0
-+            ? 'bg-destructive/80'
-+            : rate >= 90
-+              ? 'bg-emerald-500/80'
-+              : rate >= 70
-+                ? 'bg-amber-500/80'
-+                : 'bg-destructive/80'
-+        return (
-+          <span
-+            key={p.t}
-+            title={`${new Date(p.t).toLocaleTimeString()} · ${p.ok}/${p.total} 成功`}
-+            className={`w-[4px] flex-none rounded-sm ${cls}`}
-+            style={{ height: `${Math.max(3, Math.round((rate / 100) * 38))}px` }}
-+          />
-+        )
-+      })}
++    <div>
++      <div className='flex h-7 items-end gap-[3px]'>
++        {arr.length ? (
++          arr.map((e) => {
++            const cls =
++              e.okN === 0 ? 'bg-destructive' : e.okN < e.total ? 'bg-amber-500' : 'bg-emerald-500'
++            return (
++              <span
++                key={e.t}
++                title={`${new Date(e.t).toLocaleTimeString()} · ${e.okN}/${e.total} 成功${e.ms ? ` · ${e.ms}ms` : ''}`}
++                className={cn('w-[10px] flex-none rounded-[3px]', cls)}
++                style={{ height: '26px' }}
++              />
++            )
++          })
++        ) : (
++          <span className='text-muted-foreground text-xs'>暂无探测记录</span>
++        )}
++      </div>
++      <div className='text-muted-foreground mt-1 flex justify-between text-[10px]'>
++        <span>PAST</span>
++        <span>NOW</span>
++      </div>
 +    </div>
 +  )
 +}
@@ -812,10 +1171,11 @@ index 0000000..63b9a1c
 +  { label: string; cls: string; dot: string }
 +> = {
 +  ok: {
-+    label: '可用',
++    label: '健康',
 +    cls: 'border-emerald-500/40 text-emerald-600 dark:text-emerald-400',
 +    dot: 'bg-emerald-500',
 +  },
++  warn: { label: '需关注', cls: 'border-amber-500/40 text-amber-600 dark:text-amber-400', dot: 'bg-amber-500' },
 +  down: { label: '异常', cls: '', dot: 'bg-destructive' },
 +  unknown: { label: '未探测', cls: '', dot: 'bg-muted-foreground' },
 +  disabled: { label: '已停用', cls: '', dot: 'bg-muted-foreground' },
@@ -824,69 +1184,184 @@ index 0000000..63b9a1c
 +
 +function GroupCard({
 +  group,
++  probeReport,
 +  expanded,
 +  onToggle,
++  intervalSec,
++  onModelSaved,
 +}: {
 +  group: GroupItem
++  probeReport?: ProbeRound
 +  expanded: boolean
 +  onToggle: () => void
++  intervalSec: number
++  onModelSaved: () => void
 +}) {
 +  const meta = STATE_META[group.state]
-+  const healthyPct =
-+    group.channelEnabled > 0
-+      ? Math.round((group.channelHealthy / group.channelEnabled) * 1000) / 10
++  const [, tick] = useState(0)
++  useEffect(() => {
++    const t = setInterval(() => tick((n) => n + 1), 1000)
++    return () => clearInterval(t)
++  }, [])
++  // 探测模型选择（管理员）：下拉分组模型 + 手动填写
++  const [modelDraft, setModelDraft] = useState<string | null>(null)
++  const [modelSaving, setModelSaving] = useState(false)
++  const modelValue = modelDraft ?? (group.probeModel || '')
++  const setModel = async (m: string) => {
++    setModelSaving(true)
++    try {
++      await saveGroupModel(group.name, m.trim())
++      setModelDraft(null)
++      onModelSaved()
++    } finally {
++      setModelSaving(false)
++    }
++  }
++  // 刷新倒计时：距下次探测（以分组最近探测时间 + 探测间隔估算）
++  const nextIn =
++    group.lastCheckAt && intervalSec
++      ? Math.max(0, Math.round(intervalSec - (Date.now() - group.lastCheckAt) / 1000))
 +      : null
++  const vMeta = VENDOR_META[group.vendor] || VENDOR_META['其它']
++  const ftSec =
++    group.firstTokenMs === null ? null : Math.round(group.firstTokenMs / 100) / 10
++
 +  return (
 +    <Card className='overflow-hidden'>
 +      <div className='flex flex-wrap items-center gap-2 border-b px-4 py-3'>
++        <span
++          className={cn(
++            'flex size-8 shrink-0 items-center justify-center rounded-full text-xs font-bold',
++            vMeta.cls
++          )}
++          title={group.vendor}
++        >
++          {vMeta.letter}
++        </span>
 +        <span className='text-base font-semibold'>{group.name}</span>
-+        <Badge variant={group.state === 'down' ? 'destructive' : 'outline'} className={meta.cls}>
++        <Badge
++          variant={group.state === 'down' ? 'destructive' : 'outline'}
++          className={meta.cls}
++        >
 +          <span className={`mr-1 size-1.5 rounded-full ${meta.dot}`} />
 +          {meta.label}
 +        </Badge>
-+        {group.ratio !== null ? (
-+          <span className='bg-amber-500/10 text-amber-600 dark:text-amber-400 rounded-full px-2 py-0.5 text-[11px] font-semibold tabular-nums'>
-+            倍率 {group.ratio}x
-+          </span>
++        {probeReport?.summary ? (
++          <Badge
++            variant='outline'
++            title={`定时 19 针探测 · ${new Date(probeReport.t).toLocaleString()} · ${probeReport.model}`}
++            className={
++              probeReport.summary.score >= 85
++                ? 'border-emerald-500/40 text-emerald-600 dark:text-emerald-400'
++                : probeReport.summary.score >= 60
++                  ? 'border-amber-500/40 text-amber-600 dark:text-amber-400'
++                  : 'border-destructive/40 text-destructive'
++            }
++          >
++            <FlaskConical className='mr-1 size-3' />
++            19针 {probeReport.summary.passed}/{probeReport.summary.total} · {probeReport.summary.score}分{' '}
++            {probeReport.summary.grade}
++          </Badge>
 +        ) : null}
 +        <span className='bg-muted text-muted-foreground rounded-full px-2 py-0.5 text-[11px]'>
-+          渠道 {group.channelEnabled}/{group.channelTotal}
++          {group.vendor}
 +        </span>
-+        <span className='bg-muted text-muted-foreground rounded-full px-2 py-0.5 text-[11px]'>
-+          模型 {group.modelCount}
-+        </span>
-+        <span className='text-muted-foreground ml-auto text-[11px]'>
-+          最后探测 {fmtAgo(group.lastCheckAt)}
++        {group.ratio !== null ? (
++          <span className='bg-amber-500/10 text-amber-600 dark:text-amber-400 rounded-full px-2 py-0.5 text-[11px] font-semibold tabular-nums'>
++            用户倍率 {group.ratio}x
++          </span>
++        ) : null}
++        <span className='text-muted-foreground ml-auto text-[11px] tabular-nums'>
++          探针 {fmtClock(group.lastCheckAt)}
 +        </span>
 +      </div>
 +
 +      <CardContent className='px-4 py-3'>
-+        <div className='flex flex-col gap-4 lg:flex-row lg:items-center'>
-+          <div className='flex flex-1 flex-col gap-1.5'>
-+            <div className='text-muted-foreground text-[11px]'>
-+              24h 可用率{' '}
-+              <span className='text-foreground text-sm font-bold tabular-nums'>
-+                {group.uptime24h === null ? '—' : `${group.uptime24h}%`}
-+              </span>
-+              <span className='mx-2'>·</span>1h 成功率{' '}
-+              <span className='text-foreground text-sm font-bold tabular-nums'>
-+                {group.success1h === null ? '—' : `${group.success1h}%`}
-+              </span>
-+              <span className='mx-2'>·</span>平均延迟{' '}
-+              <span className='text-foreground text-sm font-bold tabular-nums'>
-+                {group.avgMs24h === null ? '—' : `${group.avgMs24h} ms`}
-+              </span>
-+            </div>
-+            <TrendChart trend={group.trend} />
-+            <div className='text-muted-foreground text-[10px]'>
-+              近期成功率趋势（每 10 分钟聚合 · {group.checks24h} 次探测）
-+            </div>
++        <div className='flex gap-2'>
++          <StatCell
++            label='缓存率 · 原始'
++            value={group.cacheRate === null ? '—' : `${group.cacheRate}%`}
++            sub={
++              group.cacheOutOfWindow
++                ? '超出保留窗口'
++                : group.cacheSamples > 0
++                  ? `近 ${group.cacheSamples} 次请求`
++                  : '暂无请求'
++            }
++          />
++          <StatCell
++            label='可用率'
++            value={group.uptime === null ? '—' : `${group.uptime}%`}
++            sub={`窗口内 ${group.checks} 次探测`}
++            tone={uptimeColor(group.uptime)}
++          />
++          <StatCell
++            label='首 TOKEN'
++            value={ftSec === null ? '—' : `${ftSec}s`}
++            sub={group.avgMs ? `探测延迟 ${group.avgMs}ms` : undefined}
++            tone={ftColor(group.firstTokenMs)}
++          />
++        </div>
++
++        {/* 探测模型选择（所有登录用户可编辑） */}
++        <div className='mt-3 flex flex-wrap items-center gap-2 rounded-lg border px-3 py-2'>
++          <FlaskConical className='text-muted-foreground size-3.5' />
++          <span className='text-xs font-medium'>探测模型</span>
++          <select
++            value=''
++            onChange={(e) => {
++              if (e.target.value) void setModel(e.target.value)
++            }}
++            disabled={modelSaving || !group.models.length}
++            className='border-input bg-background h-7 max-w-[200px] rounded-md border px-1.5 text-xs'
++            title='从该分组模型列表中选择'
++          >
++            <option value=''>从模型列表选择…</option>
++            {group.models.slice(0, 100).map((m) => (
++              <option key={m} value={m}>
++                {m}
++              </option>
++            ))}
++          </select>
++          <Input
++            value={modelValue}
++            placeholder='或手动填写模型名'
++            className='h-7 w-56 text-xs'
++            onChange={(e) => setModelDraft(e.target.value)}
++          />
++          <Button
++            variant='outline'
++            size='sm'
++            className='h-7 px-2 text-xs'
++            disabled={modelSaving || !modelValue.trim()}
++            onClick={() => void setModel(modelValue)}
++          >
++            {modelSaving ? '保存中…' : '保存'}
++          </Button>
++          {modelValue ? (
++            <Button
++              variant='ghost'
++              size='sm'
++              className='text-muted-foreground h-7 px-2 text-xs'
++              disabled={modelSaving}
++              onClick={() => void setModel('')}
++            >
++              清除
++            </Button>
++          ) : null}
++          <span className='text-muted-foreground ml-auto text-[11px]'>
++            保存后从下一轮探测生效
++          </span>
++        </div>
++
++        <div className='mt-3'>
++          <div className='text-muted-foreground mb-1 flex items-center justify-between text-[11px]'>
++            <span>近 {group.recent.length || 0} 次记录</span>
++            <span className='tabular-nums'>
++              {nextIn !== null && nextIn > 0 ? `${nextIn}s 后刷新` : '即将刷新'}
++            </span>
 +          </div>
-+          <div className='flex items-center justify-around gap-3 lg:justify-end'>
-+            <Donut label='24h 可用率' value={group.uptime24h} />
-+            <Donut label='1h 成功率' value={group.success1h} />
-+            <Donut label='健康渠道' value={healthyPct} />
-+          </div>
++          <EventBars events={group.recent} />
 +        </div>
 +
 +        <div className='mt-3 flex items-center gap-2'>
@@ -897,7 +1372,57 @@ index 0000000..63b9a1c
 +        </div>
 +
 +        {expanded ? (
-+          <div className='mt-3'>
++          <div className='mt-3 flex flex-col gap-3'>
++            {probeReport ? (
++              <div className='rounded-lg border px-3 py-2'>
++                <div className='mb-1.5 flex flex-wrap items-center gap-2 text-[11px]'>
++                  <FlaskConical className='text-muted-foreground size-3.5' />
++                  <span className='font-semibold'>最近一轮定时 19 针探测</span>
++                  <span className='text-muted-foreground'>
++                    {new Date(probeReport.t).toLocaleString()} · {probeReport.mode} ·{' '}
++                    {probeReport.model}
++                  </span>
++                  {probeReport.summary ? (
++                    <span className='font-semibold tabular-nums'>
++                      {probeReport.summary.score} 分（{probeReport.summary.grade}）· 通过{' '}
++                      {probeReport.summary.passed}/{probeReport.summary.total} · 警告{' '}
++                      {probeReport.summary.warned} · 失败 {probeReport.summary.failed}
++                    </span>
++                  ) : (
++                    <span className='text-destructive'>
++                      执行失败：{probeReport.error || '未知错误'}
++                    </span>
++                  )}
++                </div>
++                {probeReport.items.length ? (
++                  <div className='grid grid-cols-1 gap-x-4 gap-y-1 sm:grid-cols-2 lg:grid-cols-3'>
++                    {probeReport.items.map((it) => {
++                      const dot =
++                        it.status === 'pass'
++                          ? 'bg-emerald-500'
++                          : it.status === 'warn'
++                            ? 'bg-amber-500'
++                            : it.status === 'skip'
++                              ? 'bg-muted-foreground/40'
++                              : 'bg-destructive'
++                      return (
++                        <div
++                          key={it.index}
++                          className='flex items-center gap-1.5 text-[11px]'
++                          title={it.evidence || it.title}
++                        >
++                          <span className={`size-1.5 flex-none rounded-full ${dot}`} />
++                          <span className='truncate font-medium'>{it.title}</span>
++                          <span className='text-muted-foreground ml-auto flex-none tabular-nums'>
++                            {it.latency}ms
++                          </span>
++                        </div>
++                      )
++                    })}
++                  </div>
++                ) : null}
++              </div>
++            ) : null}
 +            {group.models.length ? (
 +              <div className='flex flex-wrap items-center gap-1.5'>
 +                {group.models.map((m) => (
@@ -922,7 +1447,238 @@ index 0000000..63b9a1c
 +  )
 +}
 +
++// 管理员：定时 19 针探测设置（含全局探测模型）
++function ProbeSchedulerDialog({
++  open,
++  groups,
++  onOpenChange,
++  onSaved,
++}: {
++  open: boolean
++  groups: GroupItem[]
++  onOpenChange: (v: boolean) => void
++  onSaved: () => void
++}) {
++  const [cfg, setCfg] = useState<ProbeSchedulerConfig>({
++    enabled: false,
++    intervalMin: 30,
++    mode: 'full',
++    model: '',
++    groups: [],
++  })
++  const [saving, setSaving] = useState(false)
++  const [error, setError] = useState<string | null>(null)
++  const [loaded, setLoaded] = useState(false)
++
++  useEffect(() => {
++    if (!open || loaded) return
++    setLoaded(true)
++    getPortalConfig()
++      .then((res) => {
++        const s = res.config?.probeScheduler
++        if (s) {
++          setCfg({
++            enabled: !!s.enabled,
++            intervalMin: Number(s.intervalMin) > 0 ? Number(s.intervalMin) : 30,
++            mode: s.mode === 'quick' ? 'quick' : 'full',
++            model: s.model || '',
++            groups: Array.isArray(s.groups) ? s.groups : [],
++          })
++        }
++      })
++      .catch(() => setError('读取配置失败'))
++  }, [open, loaded])
++
++  const updateRow = (i: number, patch: Partial<ProbeSchedulerConfig['groups'][number]>) => {
++    setCfg((prev) => ({
++      ...prev,
++      groups: prev.groups.map((g, gi) => (gi === i ? { ...g, ...patch } : g)),
++    }))
++  }
++
++  const save = async () => {
++    setSaving(true)
++    setError(null)
++    try {
++      await savePortalConfig({
++        probeScheduler: {
++          ...cfg,
++          intervalMin: Math.max(5, Math.round(Number(cfg.intervalMin) || 30)),
++          model: (cfg.model || '').trim(),
++          groups: cfg.groups.filter((g) => g.group && g.apiKey),
++        },
++      })
++      onOpenChange(false)
++      onSaved()
++    } catch (e) {
++      setError(e instanceof Error ? e.message : String(e))
++    } finally {
++      setSaving(false)
++    }
++  }
++
++  const groupNames = useMemo(() => groups.map((g) => g.name), [groups])
++
++  return (
++    <Dialog open={open} onOpenChange={onOpenChange}>
++      <DialogContent className='max-w-2xl'>
++        <DialogHeader>
++          <DialogTitle>定时 19 针探测设置</DialogTitle>
++        </DialogHeader>
++        <div className='flex flex-col gap-3'>
++          <label className='flex items-center justify-between gap-3 rounded-lg border px-3 py-2'>
++            <div>
++              <div className='text-xs font-medium'>启用定时探测</div>
++              <div className='text-muted-foreground text-[11px]'>
++                每 {Math.max(5, Math.round(Number(cfg.intervalMin) || 30))} 分钟对所有配置的分组各跑一轮
++                探测（会消耗真实 Token）
++              </div>
++            </div>
++            <Switch
++              checked={cfg.enabled}
++              onCheckedChange={(v) => setCfg((p) => ({ ...p, enabled: v }))}
++            />
++          </label>
++
++          <div className='flex flex-wrap items-center gap-2'>
++            <span className='shrink-0 text-xs font-medium'>探测模型</span>
++            <Input
++              value={cfg.model || ''}
++              placeholder='自选模型名，如 claude-sonnet-5（分组未指定时使用）'
++              className='h-8 w-72 text-xs'
++              onChange={(e) => setCfg((p) => ({ ...p, model: e.target.value }))}
++            />
++            <select
++              value=''
++              disabled={!groupNames.length}
++              onChange={(e) => {
++                if (e.target.value) setCfg((p) => ({ ...p, model: e.target.value }))
++              }}
++              className='border-input bg-background h-8 rounded-md border px-1.5 text-xs'
++            >
++              <option value=''>从分组模型选择…</option>
++              {[...new Set(groups.flatMap((g) => g.models))].slice(0, 100).map((m) => (
++                <option key={m} value={m}>
++                  {m}
++                </option>
++              ))}
++            </select>
++            <span className='text-muted-foreground text-[11px]'>换模型后从下一轮探测生效</span>
++          </div>
++
++          <div className='flex items-center gap-2'>
++            <span className='shrink-0 text-xs font-medium'>间隔（分钟）</span>
++            <Input
++              value={String(cfg.intervalMin)}
++              inputMode='numeric'
++              className='h-8 w-24 text-xs'
++              onChange={(e) =>
++                setCfg((p) => ({ ...p, intervalMin: Number(e.target.value) || 30 }))
++              }
++            />
++            <div className='bg-muted flex rounded-lg p-0.5'>
++              {(['full', 'quick'] as const).map((m) => (
++                <button
++                  key={m}
++                  type='button'
++                  onClick={() => setCfg((p) => ({ ...p, mode: m }))}
++                  className={cn(
++                    'rounded-md px-2 py-1 text-[11px] font-semibold transition',
++                    cfg.mode === m
++                      ? 'bg-background text-foreground shadow-sm'
++                      : 'text-muted-foreground'
++                  )}
++                >
++                  {m === 'full' ? '完整 19 针' : '极速 8 针'}
++                </button>
++              ))}
++            </div>
++          </div>
++
++          <div className='flex flex-col gap-2'>
++            {cfg.groups.map((g, i) => (
++              <div key={i} className='grid grid-cols-12 items-center gap-1.5'>
++                <select
++                  value={g.group}
++                  onChange={(e) => updateRow(i, { group: e.target.value })}
++                  className='border-input bg-background col-span-3 h-8 rounded-md border px-1.5 text-xs'
++                >
++                  {groupNames.map((n) => (
++                    <option key={n} value={n}>
++                      {n}
++                    </option>
++                  ))}
++                </select>
++                <Input
++                  value={g.baseUrl}
++                  placeholder='Base URL（默认本站）'
++                  className='col-span-3 h-8 text-xs'
++                  onChange={(e) => updateRow(i, { baseUrl: e.target.value })}
++                />
++                <Input
++                  value={g.apiKey}
++                  placeholder='sk-…（该分组的密钥）'
++                  className='col-span-3 h-8 text-xs'
++                  onChange={(e) => updateRow(i, { apiKey: e.target.value })}
++                />
++                <Input
++                  value={g.model}
++                  placeholder='模型（可留空用全局）'
++                  className='col-span-2 h-8 text-xs'
++                  onChange={(e) => updateRow(i, { model: e.target.value })}
++                />
++                <Button
++                  variant='outline'
++                  size='sm'
++                  className='col-span-1 h-8 px-2'
++                  onClick={() =>
++                    setCfg((p) => ({ ...p, groups: p.groups.filter((_, gi) => gi !== i) }))
++                  }
++                >
++                  ✕
++                </Button>
++              </div>
++            ))}
++            <Button
++              variant='outline'
++              size='sm'
++              className='self-start'
++              onClick={() =>
++                setCfg((p) => ({
++                  ...p,
++                  groups: [
++                    ...p.groups,
++                    {
++                      group: groupNames[0] || 'default',
++                      baseUrl: '',
++                      apiKey: '',
++                      model: '',
++                    },
++                  ],
++                }))
++              }
++            >
++              + 添加分组
++            </Button>
++          </div>
++
++          {error ? <div className='text-destructive text-xs'>{error}</div> : null}
++        </div>
++        <DialogFooter>
++          <Button variant='outline' onClick={() => onOpenChange(false)}>
++            取消
++          </Button>
++          <Button onClick={() => void save()} disabled={saving}>
++            {saving ? '保存中…' : '保存'}
++          </Button>
++        </DialogFooter>
++      </DialogContent>
++    </Dialog>
++  )
++}
++
 +export function GatewayStatusPage() {
++  const [windowKey, setWindowKey] = useState<WindowKey>('24h')
 +  const [data, setData] = useState<GroupStatus | null>(null)
 +  const [error, setError] = useState<string | null>(null)
 +  const [loading, setLoading] = useState(false)
@@ -933,7 +1689,7 @@ index 0000000..63b9a1c
 +  const load = useCallback(async () => {
 +    try {
 +      setLoading(true)
-+      const res = await getGroupStatus()
++      const res = await getGroupStatus(windowKey)
 +      setData(res)
 +      setError(null)
 +    } catch (e) {
@@ -941,7 +1697,7 @@ index 0000000..63b9a1c
 +    } finally {
 +      setLoading(false)
 +    }
-+  }, [])
++  }, [windowKey])
 +
 +  useEffect(() => {
 +    void load()
@@ -968,11 +1724,29 @@ index 0000000..63b9a1c
 +  const overall = data?.overall
 +  const groups = data?.groups ?? []
 +  const empty = useMemo(() => !groups.length && !data?.dbError, [groups, data])
++  const isAdmin = useAuthStore((s) => Boolean(s.user?.role && s.user.role >= ROLE.ADMIN))
++  const [schedOpen, setSchedOpen] = useState(false)
++
++  // 按厂商分区渲染（分组主要厂商），保持后端排序
++  const vendorSections = useMemo(() => {
++    const order = new Map<string, GroupItem[]>()
++    for (const g of groups) {
++      if (!order.has(g.vendor)) order.set(g.vendor, [])
++      order.get(g.vendor)!.push(g)
++    }
++    return [...order.entries()]
++  }, [groups])
 +
 +  return (
 +    <SectionPageLayout>
 +      <SectionPageLayout.Title>分组状态</SectionPageLayout.Title>
 +      <SectionPageLayout.Actions>
++        {isAdmin ? (
++          <Button variant='outline' size='sm' onClick={() => setSchedOpen(true)}>
++            <Settings2 />
++            定时探测
++          </Button>
++        ) : null}
 +        <label className='text-muted-foreground flex items-center gap-1.5 text-xs select-none'>
 +          <input
 +            type='checkbox'
@@ -1002,51 +1776,72 @@ index 0000000..63b9a1c
 +            </div>
 +          ) : null}
 +
-+          <div className='grid grid-cols-2 gap-3 lg:grid-cols-4'>
-+            <Card>
-+              <CardContent className='px-4 py-3'>
-+                <div className='text-muted-foreground text-xs font-medium'>分组总数</div>
-+                <div className='mt-1 text-2xl font-bold tracking-tight tabular-nums'>
-+                  {overall?.total ?? '–'}
-+                </div>
-+              </CardContent>
-+            </Card>
-+            <Card>
-+              <CardContent className='px-4 py-3'>
-+                <div className='text-muted-foreground text-xs font-medium'>可用分组</div>
-+                <div className='text-emerald-600 dark:text-emerald-400 mt-1 text-2xl font-bold tracking-tight tabular-nums'>
-+                  {overall?.ok ?? '–'}
-+                </div>
-+              </CardContent>
-+            </Card>
-+            <Card>
-+              <CardContent className='px-4 py-3'>
-+                <div className='text-muted-foreground text-xs font-medium'>异常分组</div>
-+                <div className='text-destructive mt-1 text-2xl font-bold tracking-tight tabular-nums'>
-+                  {overall?.down ?? '–'}
-+                </div>
-+              </CardContent>
-+            </Card>
-+            <Card>
-+              <CardContent className='px-4 py-3'>
-+                <div className='text-muted-foreground text-xs font-medium'>整体 24h 可用率</div>
-+                <div className='mt-1 text-2xl font-bold tracking-tight tabular-nums'>
-+                  {overall?.uptime24h === null || overall?.uptime24h === undefined
-+                    ? '–'
-+                    : `${overall.uptime24h}%`}
-+                </div>
-+              </CardContent>
-+            </Card>
-+          </div>
-+
-+          <div className='text-muted-foreground flex flex-wrap items-center gap-2 px-1 text-xs'>
-+            <Activity className='size-3.5' />
-+            <span className='text-foreground font-medium'>分组列表</span>
-+            <span>按渠道挂载分组聚合 · 每 {data?.intervalSec ?? 180}s 主动探测一次</span>
-+            <span className='ml-auto'>
-+              {data ? `更新于 ${new Date(data.updatedAt).toLocaleTimeString()}` : '加载中…'}
-+            </span>
-+          </div>
++          {/* 顶部条：窗口 Tab + 口径说明 + 整体指标 */}
++          <Card className='rounded-xl'>
++            <div className='flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-2.5'>
++              <div className='bg-muted flex rounded-lg p-0.5'>
++                {WINDOW_TABS.map((t) => (
++                  <button
++                    key={t.key}
++                    type='button'
++                    onClick={() => setWindowKey(t.key)}
++                    className={cn(
++                      'rounded-md px-3 py-1 text-xs font-semibold transition',
++                      windowKey === t.key
++                        ? 'bg-background text-foreground shadow-sm'
++                        : 'text-muted-foreground hover:text-foreground'
++                    )}
++                  >
++                    {t.label}
++                  </button>
++                ))}
++              </div>
++              <span className='text-muted-foreground text-[11px]'>
++                可用率与探测状态：可用率 ≥70% 绿 / ≥30% 黄 / &lt;30% 红
++              </span>
++              <span className='text-muted-foreground ml-auto text-xs'>
++                更新于{' '}
++                <span className='text-foreground font-semibold tabular-nums'>
++                  {data ? new Date(data.updatedAt).toLocaleString('zh-CN', { hour12: false }) : '…'}
++                </span>
++              </span>
++            </div>
++            <div className='text-muted-foreground flex flex-wrap items-center gap-x-3 gap-y-1 border-t px-4 py-2 text-xs'>
++              <span>
++                整体可用率{' '}
++                <span
++                  className={cn(
++                    'text-sm font-bold tabular-nums',
++                    uptimeColor(overall?.uptime ?? null)
++                  )}
++                >
++                  {overall?.uptime === null || overall?.uptime === undefined
++                    ? '—'
++                    : `${overall.uptime}%`}
++                </span>
++              </span>
++              <span>
++                整体缓存率{' '}
++                <span className='text-foreground text-sm font-bold tabular-nums'>
++                  {overall?.cacheOutOfWindow
++                    ? '超出保留窗口'
++                    : overall?.cacheRate === null || overall?.cacheRate === undefined
++                      ? '—'
++                      : `${overall.cacheRate}%（原始）`}
++                </span>
++              </span>
++              {data?.probeModel ? (
++                <span>
++                  探测模型{' '}
++                  <span className='text-foreground font-semibold'>{data.probeModel}</span>
++                </span>
++              ) : null}
++              <span className='ml-auto flex items-center gap-1'>
++                <Activity className='size-3.5' />
++                每 {data?.intervalSec ?? 180}s 探测一次 · 记录保留 24h
++              </span>
++            </div>
++          </Card>
 +
 +          {empty ? (
 +            <Card>
@@ -1059,22 +1854,55 @@ index 0000000..63b9a1c
 +              </div>
 +            </Card>
 +          ) : (
-+            <div className='grid grid-cols-1 gap-3 xl:grid-cols-2'>
-+              {groups.map((g) => (
-+                <GroupCard
-+                  key={g.name}
-+                  group={g}
-+                  expanded={expanded.has(g.name)}
-+                  onToggle={() => toggle(g.name)}
-+                />
-+              ))}
-+            </div>
++            vendorSections.map(([vendor, list]) => {
++              const vMeta = VENDOR_META[vendor] || VENDOR_META['其它']
++              return (
++                <div key={vendor} className='flex flex-col gap-3'>
++                  <div className='flex items-center gap-2 px-1'>
++                    <span
++                      className={cn(
++                        'flex size-9 items-center justify-center rounded-full text-sm font-bold',
++                        vMeta.cls
++                      )}
++                    >
++                      {vMeta.letter}
++                    </span>
++                    <span className='text-lg font-bold'>{vendor}</span>
++                    <span className='bg-muted text-muted-foreground rounded-full px-2 py-0.5 text-xs tabular-nums'>
++                      {list.length}
++                    </span>
++                  </div>
++                  <div className='grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3'>
++                    {list.map((g) => (
++                      <GroupCard
++                        key={g.name}
++                        group={g}
++                        probeReport={data?.probeReports?.[g.name]}
++                        expanded={expanded.has(g.name)}
++                        onToggle={() => toggle(g.name)}
++                        intervalSec={data?.intervalSec ?? 180}
++                        onModelSaved={() => void load()}
++                      />
++                    ))}
++                  </div>
++                </div>
++              )
++            })
 +          )}
++
++          <ProbeSchedulerDialog
++            open={schedOpen}
++            groups={groups}
++            onOpenChange={setSchedOpen}
++            onSaved={() => void load()}
++          />
 +
 +          <p className='text-muted-foreground px-1 text-[11px] leading-relaxed'>
 +            探测方式：以只读方式读取 New API 渠道表，使用渠道密钥直接请求该渠道的
 +            <code className='bg-muted mx-1 rounded px-1'>/v1/models</code>
-+            做连通性验证，不消耗生成 Token；分组可用性由其挂载渠道的探测结果聚合而成，数据保留约 24 小时。
++            做连通性验证，不消耗生成 Token；可用率按所选时间窗口（1h/6h/12h/24h）内的探测成功率计算；缓存率取该分组消费日志的
++            cache_tokens ÷ prompt_tokens（token 加权，原始值）；首 TOKEN
++            取该分组消费日志的首字延迟（frt）平均值；全部记录滑动保留 24 小时。
 +          </p>
 +        </div>
 +      </SectionPageLayout.Content>
@@ -1203,7 +2031,7 @@ index 709bb42..f1db923 100644
            )
          },
 diff --git a/web/src/features/keys/components/api-keys-mutate-drawer.tsx b/web/src/features/keys/components/api-keys-mutate-drawer.tsx
-index 684cef5..8e7ae37 100644
+index 684cef5..2c0c258 100644
 --- a/web/src/features/keys/components/api-keys-mutate-drawer.tsx
 +++ b/web/src/features/keys/components/api-keys-mutate-drawer.tsx
 @@ -78,6 +78,7 @@ import {
@@ -1276,7 +2104,7 @@ index 684cef5..8e7ae37 100644
        setInitializedTarget(target)
      }
    }, [
-@@ -417,101 +431,96 @@ export function ApiKeysMutateDrawer({
+@@ -417,101 +431,103 @@ export function ApiKeysMutateDrawer({
                <FormField
                  control={form.control}
                  name='group'
@@ -1304,6 +2132,8 @@ index 684cef5..8e7ae37 100644
 +                          mode: form.watch('auto_groups_mode') || 'inherit',
 +                          autoFallback: form.watch('auto_fallback') ?? true,
 +                          maxRatio: maxRatioText,
++                          strategy:
++                            form.watch('auto_group_strategy') ?? 'ratio',
 +                        }}
 +                        onChange={(next) => {
 +                          form.setValue('group', next.group, {
@@ -1320,6 +2150,11 @@ index 684cef5..8e7ae37 100644
 +                          form.setValue('auto_fallback', next.autoFallback, {
                              shouldDirty: true,
                            })
++                          form.setValue(
++                            'auto_group_strategy',
++                            next.strategy ?? 'ratio',
++                            { shouldDirty: true }
++                          )
 +                          form.setValue(
 +                            'cross_group_retry',
 +                            next.group === 'auto',
@@ -1453,10 +2288,10 @@ index 684cef5..8e7ae37 100644
                  control={form.control}
 diff --git a/web/src/features/keys/components/group-strategy-picker.tsx b/web/src/features/keys/components/group-strategy-picker.tsx
 new file mode 100644
-index 0000000..1c2f9cb
+index 0000000..44d144c
 --- /dev/null
 +++ b/web/src/features/keys/components/group-strategy-picker.tsx
-@@ -0,0 +1,240 @@
+@@ -0,0 +1,295 @@
 +import { useMemo } from 'react'
 +import { ChevronRight, Layers, ShieldAlert } from 'lucide-react'
 +import { useTranslation } from 'react-i18next'
@@ -1478,7 +2313,31 @@ index 0000000..1c2f9cb
 +  autoFallback: boolean
 +  /** 最高可接受倍率（仅用于筛选候选，空表示不限） */
 +  maxRatio: string
++  /** 候选链排序策略：ratio 倍率升序 / price 分组倍率升序 / cache 缓存率降序 */
++  strategy: 'ratio' | 'price' | 'cache'
 +}
++
++const STRATEGY_OPTIONS: Array<{
++  value: GroupStrategyValue['strategy']
++  labelKey: string
++  descKey: string
++}> = [
++  {
++    value: 'ratio',
++    labelKey: 'By ratio (cheapest first)',
++    descKey: 'User-perceived group ratio, ascending',
++  },
++  {
++    value: 'price',
++    labelKey: 'By price (group ratio)',
++    descKey: 'Raw GroupRatio, ascending',
++  },
++  {
++    value: 'cache',
++    labelKey: 'By cache hit rate',
++    descKey: 'Higher cache hit rate first (last 60 requests)',
++  },
++]
 +
 +type GroupStrategyPickerProps = {
 +  value: GroupStrategyValue
@@ -1586,6 +2445,34 @@ index 0000000..1c2f9cb
 +        </select>
 +      ) : (
 +        <>
++          {/* 排序策略 */}
++          <div>
++            <div className='mb-1 text-xs font-medium'>
++              {t('Traffic ordering strategy')}
++            </div>
++            <div className='grid grid-cols-3 gap-1.5'>
++              {STRATEGY_OPTIONS.map((opt) => (
++                <button
++                  key={opt.value}
++                  type='button'
++                  disabled={disabled}
++                  title={t(opt.descKey)}
++                  onClick={() =>
++                    onChange({ ...value, strategy: opt.value })
++                  }
++                  className={cn(
++                    'rounded-md border px-1.5 py-1.5 text-[11px] font-medium transition',
++                    (value.strategy ?? 'ratio') === opt.value
++                      ? 'border-primary/60 bg-primary/5 text-foreground'
++                      : 'text-muted-foreground hover:bg-muted/40'
++                  )}
++                >
++                  {t(opt.labelKey)}
++                </button>
++              ))}
++            </div>
++          </div>
++
 +          <div className='flex items-center gap-2'>
 +            <span className='shrink-0 text-xs font-medium'>
 +              {t('Max acceptable ratio')}
@@ -1650,7 +2537,10 @@ index 0000000..1c2f9cb
 +
 +          <div className='text-[11px] leading-relaxed'>
 +            <span className='text-muted-foreground'>
-+              {t('Traffic order (cheapest first)')}：
++              {(value.strategy ?? 'ratio') === 'cache'
++                ? t('Traffic order (higher cache hit rate first)')
++                : t('Traffic order (cheapest first)')}
++              ：
 +            </span>
 +            {selected.length ? (
 +              <span className='inline-flex flex-wrap items-center gap-1 align-middle'>
@@ -1698,69 +2588,85 @@ index 0000000..1c2f9cb
 +  )
 +}
 diff --git a/web/src/features/keys/lib/api-key-form.ts b/web/src/features/keys/lib/api-key-form.ts
-index 9c71df7..43b1abf 100644
+index 9c71df7..797e278 100644
 --- a/web/src/features/keys/lib/api-key-form.ts
 +++ b/web/src/features/keys/lib/api-key-form.ts
-@@ -44,6 +44,7 @@ export function getApiKeyFormSchema(t: TFunction, maxAutoGroups = 5) {
+@@ -44,6 +44,8 @@ export function getApiKeyFormSchema(t: TFunction, maxAutoGroups = 5) {
        group: z.string().optional(),
        auto_groups_mode: z.enum(['inherit', 'custom']),
        auto_groups: z.array(z.string()),
 +      auto_fallback: z.boolean(),
++      auto_group_strategy: z.enum(['ratio', 'price', 'cache']),
        cross_group_retry: z.boolean().optional(),
        tokenCount: z.number().min(1).optional(),
      })
-@@ -115,6 +116,7 @@ export const API_KEY_FORM_DEFAULT_VALUES: ApiKeyFormValues = {
+@@ -115,6 +117,8 @@ export const API_KEY_FORM_DEFAULT_VALUES: ApiKeyFormValues = {
    group: DEFAULT_GROUP,
    auto_groups_mode: 'inherit',
    auto_groups: [],
 +  auto_fallback: true,
++  auto_group_strategy: 'ratio',
    cross_group_retry: true,
    tokenCount: 1,
  }
-@@ -127,6 +129,7 @@ export function getApiKeyFormDefaultValues(
+@@ -127,6 +131,8 @@ export function getApiKeyFormDefaultValues(
      group: defaultUseAutoGroup ? 'auto' : DEFAULT_GROUP,
      auto_groups_mode: 'inherit',
      auto_groups: [],
 +    auto_fallback: true,
++    auto_group_strategy: 'ratio',
      cross_group_retry: defaultUseAutoGroup,
    }
  }
-@@ -159,6 +162,7 @@ export function transformFormDataToPayload(
+@@ -159,6 +165,9 @@ export function transformFormDataToPayload(
        data.group === 'auto' && data.auto_groups_mode === 'custom'
          ? data.auto_groups
          : [],
 +    auto_fallback: data.group === 'auto' ? !!data.auto_fallback : false,
++    auto_group_strategy:
++      data.group === 'auto' ? (data.auto_group_strategy ?? 'ratio') : 'ratio',
      cross_group_retry: data.group === 'auto' ? !!data.cross_group_retry : false,
    }
  }
-@@ -194,6 +198,7 @@ export function transformApiKeyToFormDefaults(
+@@ -194,6 +203,12 @@ export function transformApiKeyToFormDefaults(
      group: apiKey.group || DEFAULT_GROUP,
      auto_groups_mode: autoGroupsMode,
      auto_groups: autoGroups,
 +    auto_fallback: apiKey.auto_fallback ?? true,
++    auto_group_strategy:
++      apiKey.auto_group_strategy === 'price' ||
++      apiKey.auto_group_strategy === 'cache'
++        ? apiKey.auto_group_strategy
++        : 'ratio',
      cross_group_retry: !!apiKey.cross_group_retry,
      tokenCount: 1,
    }
 diff --git a/web/src/features/keys/types.ts b/web/src/features/keys/types.ts
-index 964b65c..fe224e4 100644
+index 964b65c..3f0719b 100644
 --- a/web/src/features/keys/types.ts
 +++ b/web/src/features/keys/types.ts
-@@ -35,6 +35,10 @@ export const apiKeySchema = z.object({
+@@ -35,6 +35,15 @@ export const apiKeySchema = z.object({
    accessed_time: z.number(),
    group: z.string().nullish().default(''),
    auto_groups: z.array(z.string()).nullish().default(null),
 +  // 自动降级状态：被连续上游故障降级的分组，以及各组当前连续失败次数
 +  auto_fallback: z.boolean().optional().default(true),
++  // 智能分组候选链排序策略：ratio 倍率升序 / price 分组倍率升序 / cache 缓存率降序
++  auto_group_strategy: z
++    .enum(['ratio', 'price', 'cache'])
++    .optional()
++    .default('ratio'),
 +  degraded_groups: z.array(z.string()).nullish().default(null),
 +  group_fail_counts: z.record(z.string(), z.number()).nullish().default(null),
    cross_group_retry: z
      .preprocess((v) => {
        if (v === 1) return true
-@@ -95,6 +99,7 @@ export interface ApiKeyFormData {
+@@ -95,6 +104,8 @@ export interface ApiKeyFormData {
    allow_user_quota_query: boolean
    group: string
    auto_groups: string[]
 +  auto_fallback: boolean
++  auto_group_strategy: string
    cross_group_retry: boolean
  }
  
@@ -2710,7 +3616,7 @@ index d536b1b..857a90b 100644
          id: 'personal',
          title: t('Personal'),
 diff --git a/web/src/i18n/locales/en.json b/web/src/i18n/locales/en.json
-index bda09fb..456a5cd 100644
+index bda09fb..58835c7 100644
 --- a/web/src/i18n/locales/en.json
 +++ b/web/src/i18n/locales/en.json
 @@ -2982,7 +2982,7 @@
@@ -2722,7 +3628,7 @@ index bda09fb..456a5cd 100644
      "For a stronger password": "For a stronger password",
      "For advanced custom channels this applies only to /v1/responses routes without protocol conversion.": "For advanced custom channels this applies only to /v1/responses routes without protocol conversion.",
      "For channels added after May 10, 2025, no need to remove \".\" from model names during deployment": "For channels added after May 10, 2025, no need to remove \".\" from model names during deployment",
-@@ -7818,6 +7818,28 @@
+@@ -7818,6 +7818,36 @@
      "Zhipu V4": "Zhipu V4",
      "Zoom": "Zoom",
      "Plugin routes": "Plugin routes",
@@ -2745,6 +3651,14 @@ index bda09fb..456a5cd 100644
 +    "Filters candidates only": "Filters candidates only",
 +    "No group matches the ratio cap": "No group matches the ratio cap",
 +    "Traffic order (cheapest first)": "Traffic order (cheapest first)",
++    "Traffic order (higher cache hit rate first)": "Traffic order (higher cache hit rate first)",
++    "Traffic ordering strategy": "Traffic ordering strategy",
++    "By ratio (cheapest first)": "By ratio (cheapest first)",
++    "By price (group ratio)": "By price (group ratio)",
++    "By cache hit rate": "By cache hit rate",
++    "User-perceived group ratio, ascending": "User-perceived group ratio, ascending",
++    "Raw GroupRatio, ascending": "Raw GroupRatio, ascending",
++    "Higher cache hit rate first (last 60 requests)": "Higher cache hit rate first (last 60 requests)",
 +    "Auto fallback": "Auto fallback",
 +    "When every selected group is degraded, allow other available groups.": "When every selected group is degraded, allow other available groups.",
 +    "Pick one group, or several: traffic always starts from the cheapest one and fails over automatically.": "Pick one group, or several: traffic always starts from the cheapest one and fails over automatically.",
@@ -2753,7 +3667,7 @@ index bda09fb..456a5cd 100644
    }
  }
 diff --git a/web/src/i18n/locales/zh.json b/web/src/i18n/locales/zh.json
-index 52369e3..a1b15dc 100644
+index 52369e3..5440e71 100644
 --- a/web/src/i18n/locales/zh.json
 +++ b/web/src/i18n/locales/zh.json
 @@ -2982,7 +2982,7 @@
@@ -2774,7 +3688,7 @@ index 52369e3..a1b15dc 100644
      "Pick at least one model": "至少选择一个模型",
      "Pick models and derive the other side with a rule to create request-to-upstream mappings.": "选择模型并用规则派生另一侧名称，生成「请求模型 → 上游模型」映射。",
      "Pick or create both a store and a product before saving.": "保存前请同时选择或创建店铺和产品。",
-@@ -7818,6 +7818,28 @@
+@@ -7818,6 +7818,36 @@
      "Zhipu V4": "智谱 V4",
      "Zoom": "缩放",
      "Plugin routes": "插件路由",
@@ -2797,6 +3711,14 @@ index 52369e3..a1b15dc 100644
 +    "Filters candidates only": "仅筛选候选，不写入令牌",
 +    "No group matches the ratio cap": "没有符合倍率上限的分组",
 +    "Traffic order (cheapest first)": "流量顺序（最便宜优先）",
++    "Traffic order (higher cache hit rate first)": "流量顺序（缓存命中高优先）",
++    "Traffic ordering strategy": "流量排序策略",
++    "By ratio (cheapest first)": "按倍率（最便宜）",
++    "By price (group ratio)": "按价格（分组倍率）",
++    "By cache hit rate": "按缓存率",
++    "User-perceived group ratio, ascending": "用户视角分组倍率，从低到高",
++    "Raw GroupRatio, ascending": "分组原始倍率（GroupRatio），从低到高",
++    "Higher cache hit rate first (last 60 requests)": "按分组近 60 次请求的缓存命中率降序",
 +    "Auto fallback": "自动兜底",
 +    "When every selected group is degraded, allow other available groups.": "所选分组全部降级时，允许回落到其它可用分组。",
 +    "Pick one group, or several: traffic always starts from the cheapest one and fails over automatically.": "可选一个分组，也可多选：流量固定从最便宜的开始，失败后自动切换。",
