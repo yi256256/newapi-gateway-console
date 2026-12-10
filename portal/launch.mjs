@@ -105,7 +105,7 @@ const consoleUrl = `http://127.0.0.1:${NEW_API_PORT}`;
 console.log(`
 --------------------------------------------
   控制台     ${consoleUrl}
-    ├ 渠道状态  ${consoleUrl}/gateway-status
+    ├ 分组状态  ${consoleUrl}/gateway-status
     └ 19 针探测 ${consoleUrl}/probe
 ${DEMO_ONLY ? '' : `  管理员     root / Admin@12345（请登录后修改）`}
   探测引擎   ${portalUrl}  （New API 自动调用，无需手动打开）

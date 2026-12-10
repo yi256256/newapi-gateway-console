@@ -135,6 +135,10 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, ...monitor.snapshot() });
     }
 
+    if (p === '/api/groups' && req.method === 'GET') {
+      return sendJson(res, 200, { ok: true, ...monitor.groupSnapshot() });
+    }
+
     if (p.startsWith('/api/status/probe/') && req.method === 'POST') {
       const id = p.split('/').pop();
       const r = await monitor.probeNow(id);

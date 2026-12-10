@@ -1,7 +1,7 @@
 # 定制版 New API 构建说明
 
 当前 `new-api.exe` 是基于官方 **v1.0.0-rc.52** 源码编译的定制版，在原始功能上新增了
-「渠道状态」与「19 针探测」两个控制台页面，以及一个同源反代接口。
+「分组状态」与「19 针探测」两个控制台页面，以及一个同源反代接口。
 
 - 官方原始二进制已备份为 `../new-api-official.exe`（需要回滚时改名即可）
 - 版本号标记为 `v1.0.0-rc.52-gateway`（左上角可见）
@@ -13,7 +13,7 @@
 | 文件 | 改动 |
 |---|---|
 | `controller/gateway_portal.go` | **新增**。把 `/api/gateway/*` 反向代理到本地聚合门户（默认 `http://127.0.0.1:3001`），`FlushInterval=-1` 保证 NDJSON 流式直发。可用环境变量 `PORTAL_BASE_URL` 覆盖地址。 |
-| `router/api-router.go` | 新增 `/api/gateway` 路由组，整组走 `UserAuth`（所有登录用户可用）；仅 `/config` 读写额外叠加 `AdminAuth`。 |
+| `router/api-router.go` | 新增 `/api/gateway` 路由组，整组走 `UserAuth`（所有登录用户可用）；仅 `/config` 读写额外叠加 `AdminAuth`。`GET /groups` 代理到门户的分组聚合快照。 |
 
 ### 密钥分组自动降级（第二期定制）
 
@@ -49,10 +49,8 @@
 
 | 文件 | 改动 |
 |---|---|
-| `web/src/features/gateway-status/{index.tsx,api.ts}` | **新增**。渠道状态页：统计卡、渠道表、24h 可用率、延迟火花线、单测按钮。 |
-| `web/src/features/probe-console/{index.tsx,api.ts}` | **新增**。19 针探测页：连接参数、模式切换、流式进度、评分卡、逐针回执；含「峰值压测」页签。 |
-| （同上，后续迭代） | 新增「密钥来源」切换：手动填写 / 用我的密钥（`GET /api/token/` 列表 + `POST /api/token/:id/key` 取明文，均为 New API 原生接口）；新增秒级等待计时与慢网关提示。 |
-| （同上，后续迭代） | 新增「密钥来源」切换：手动填写 / 用我的密钥（`GET /api/token/` 列表 + `POST /api/token/:id/key` 取明文，均为 New API 原生接口）；新增秒级等待计时与慢网关提示。 |
+| `web/src/features/gateway-status/{index.tsx,api.ts}` | **新增**。分组状态页：分组卡片（可用徽章、倍率、24h 可用率 / 1h 成功率 / 健康渠道三圆环、10 分钟成功率趋势、展开显示全部模型）。 |
+| `web/src/features/probe-console/{index.tsx,api.ts}` | **新增**。19 针探测页：连接参数、模式切换、流式进度、评分卡、逐针回执；含「峰值压测」页签；「密钥来源」切换（手动填写 / 用我的密钥）；秒级等待计时与慢网关提示。 |
 | `web/src/routes/_authenticated/gateway-status/index.tsx` | **新增**路由 `/gateway-status`（USER 及以上）。 |
 | `web/src/routes/_authenticated/probe/index.tsx` | **新增**路由 `/probe`（USER 及以上，不要求管理员）。 |
 | `web/src/hooks/use-sidebar-data.ts` | 新增「聚合监控」分组，含两个菜单项（均无 `requiredRole`，登录即可见）；补充 `HeartPulse` 图标导入。 |

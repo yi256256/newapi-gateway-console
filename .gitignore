@@ -10,6 +10,8 @@ node_modules/
 one-api.db
 one-api.db-shm
 one-api.db-wal
+one-api.db.bak*
+*.db.bak*
 
 # 编辑器 / 系统
 .vscode/

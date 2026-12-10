@@ -300,4 +300,143 @@ export class Monitor {
       },
     };
   }
+
+  // 读取 options 表里的 GroupRatio（分组倍率），失败返回 null
+  readGroupRatios() {
+    if (!this.dbPath) return null;
+    let db;
+    try {
+      db = new DatabaseSync(this.dbPath, { readOnly: true });
+      const row = db.prepare("SELECT value FROM options WHERE key = 'GroupRatio'").get();
+      if (!row || !row.value) return null;
+      const parsed = JSON.parse(row.value);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  // 分组状态快照：把渠道按 group 字段（逗号分隔）聚合，叠加倍率与探测统计
+  groupSnapshot() {
+    const chans = this.snapshot().channels;
+    const ratios = this.readGroupRatios() || {};
+    const now = Date.now();
+    const hourAgo = now - 3600 * 1000;
+    const dayAgo = now - 24 * 3600 * 1000;
+
+    const map = new Map();
+    const ensure = (g) => {
+      if (!map.has(g)) map.set(g, { name: g, channels: [], models: new Set() });
+      return map.get(g);
+    };
+    for (const ch of chans) {
+      const names = String(ch.group || 'default')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      for (const g of names) {
+        const entry = ensure(g);
+        entry.channels.push(ch);
+        for (const m of ch.models) entry.models.add(m);
+      }
+    }
+    // GroupRatio 里定义了但没有任何渠道挂载的分组也展示
+    for (const g of Object.keys(ratios)) ensure(g);
+
+    const TEN_MIN = 10 * 60 * 1000;
+    const groups = [...map.values()].map(({ name, channels, models }) => {
+      const enabled = channels.filter((c) => c.status === 1);
+      const healthy = enabled.filter((c) => c.lastOk === true);
+      const modelList = [...models].sort();
+
+      let checks = 0;
+      let okSum = 0;
+      let msSum = 0;
+      let msChecks = 0;
+      let checks1h = 0;
+      let ok1h = 0;
+      let lastCheckAt = 0;
+      const buckets = new Map(); // 10min → { t, ok, total }
+      for (const c of channels) {
+        for (const s of c.samples) {
+          if (s.t < dayAgo) continue;
+          checks += 1;
+          if (s.ok) okSum += 1;
+          if (s.ok && typeof s.ms === 'number' && s.ms > 0) {
+            msSum += s.ms;
+            msChecks += 1;
+          }
+          if (s.t >= hourAgo) {
+            checks1h += 1;
+            if (s.ok) ok1h += 1;
+          }
+          if (s.t > lastCheckAt) lastCheckAt = s.t;
+          const bt = Math.floor(s.t / TEN_MIN) * TEN_MIN;
+          const b = buckets.get(bt) || { t: bt, ok: 0, total: 0 };
+          b.total += 1;
+          if (s.ok) b.ok += 1;
+          buckets.set(bt, b);
+        }
+      }
+
+      let state = 'unknown';
+      if (!channels.length) state = 'empty';
+      else if (!enabled.length) state = 'disabled';
+      else if (healthy.length > 0) state = 'ok';
+      else if (enabled.some((c) => c.lastOk === false)) state = 'down';
+
+      const ratioRaw = ratios[name];
+      const ratio = typeof ratioRaw === 'number' ? ratioRaw : Number.isFinite(Number(ratioRaw)) ? Number(ratioRaw) : null;
+
+      return {
+        name,
+        ratio,
+        state,
+        channelTotal: channels.length,
+        channelEnabled: enabled.length,
+        channelHealthy: healthy.length,
+        modelCount: modelList.length,
+        models: modelList,
+        uptime24h: checks ? Math.round((okSum / checks) * 1000) / 10 : null,
+        avgMs24h: msChecks ? Math.round(msSum / msChecks) : null,
+        success1h: checks1h ? Math.round((ok1h / checks1h) * 1000) / 10 : null,
+        checks24h: checks,
+        lastCheckAt: lastCheckAt || null,
+        trend: [...buckets.values()].sort((a, b) => a.t - b.t),
+      };
+    });
+    groups.sort((a, b) => {
+      const rank = { ok: 0, unknown: 1, down: 2, disabled: 3, empty: 4 };
+      return (rank[a.state] ?? 9) - (rank[b.state] ?? 9) || a.name.localeCompare(b.name);
+    });
+
+    let gChecks = 0;
+    let gOk = 0;
+    for (const g of groups) {
+      if (g.uptime24h !== null && g.checks24h) {
+        gChecks += g.checks24h;
+        gOk += (g.uptime24h / 100) * g.checks24h;
+      }
+    }
+    return {
+      updatedAt: now,
+      dbPath: this.dbPath || null,
+      dbError: this.dbError,
+      intervalSec: this.config.intervalSec || 180,
+      groups,
+      overall: {
+        total: groups.length,
+        ok: groups.filter((g) => g.state === 'ok').length,
+        down: groups.filter((g) => g.state === 'down').length,
+        disabled: groups.filter((g) => g.state === 'disabled' || g.state === 'empty').length,
+        uptime24h: gChecks ? Math.round((gOk / gChecks) * 1000) / 10 : null,
+      },
+    };
+  }
 }
