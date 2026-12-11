@@ -552,6 +552,88 @@ export class Monitor {
     }
   }
 
+  // 真实请求可用率：成功请求(type=2) / (成功 + 上游失败 type=5)
+  // 口径：按 request_id 去重（一次请求跨分组重试只算一次，成功优先归属成功分组；
+  // 全部失败则归属最后一次尝试的分组）。4xx/客户端取消不计入分母。
+  readRequestStats(windowSec) {
+    if (!this.dbPath) return {};
+    let db;
+    try {
+      db = new DatabaseSync(this.dbPath, { readOnly: true });
+      db.exec('PRAGMA busy_timeout = 3000');
+      const cutoff = Math.floor((Date.now() - windowSec * 1000) / 1000);
+      const rows = db
+        .prepare(
+          `SELECT req, grp, type, other, content FROM (
+             SELECT COALESCE(NULLIF(request_id, ''), 'row-' || id) AS req,
+                    "group" AS grp,
+                    type,
+                    other,
+                    content,
+                    ROW_NUMBER() OVER (
+                      PARTITION BY COALESCE(NULLIF(request_id, ''), 'row-' || id)
+                      ORDER BY (type = 2) DESC, id DESC
+                    ) AS rn
+             FROM logs
+             WHERE type IN (2, 5) AND created_at >= ?
+           ) WHERE rn = 1`
+        )
+        .all(cutoff);
+      const stats = {};
+      for (const r of rows) {
+        const g = String(r.grp || 'default');
+        if (!stats[g]) stats[g] = { ok: 0, fail: 0, total: 0 };
+        if (r.type === 2) {
+          stats[g].ok += 1;
+          stats[g].total += 1;
+          continue;
+        }
+        // type=5：只统计上游侧失败；4xx/用户取消不算渠道的问题
+        let code = 0;
+        try {
+          const o = JSON.parse(r.other || '{}');
+          code = Number(o.status_code ?? o.statusCode ?? 0) || 0;
+        } catch {
+          code = 0;
+        }
+        const content = String(r.content || '');
+        const clientGone = /context canceled|client disconnected|client closed|broken pipe/i.test(content);
+        const upstreamFail = code === 0 || code === 429 || code >= 500;
+        if (clientGone || !upstreamFail) continue;
+        stats[g].fail += 1;
+        stats[g].total += 1;
+      }
+      const out = {};
+      let allOk = 0;
+      let allTotal = 0;
+      for (const [g, s] of Object.entries(stats)) {
+        if (!s.total) continue;
+        out[g] = {
+          ok: s.ok,
+          fail: s.fail,
+          total: s.total,
+          uptime: Math.round((s.ok / s.total) * 1000) / 10,
+        };
+        allOk += s.ok;
+        allTotal += s.total;
+      }
+      out.global = {
+        ok: allOk,
+        total: allTotal,
+        uptime: allTotal ? Math.round((allOk / allTotal) * 1000) / 10 : null,
+      };
+      return out;
+    } catch {
+      return {};
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
   // 分组状态快照：把渠道按 group 字段（逗号分隔）聚合，叠加倍率与探测统计。
   // windowKey: 90m/24h（原始样本）| 7d/30d（小时聚合；缓存率/首字降级为 null）
   groupSnapshot(windowKey = '24h') {
@@ -559,6 +641,7 @@ export class Monitor {
     const chans = this.snapshot().channels;
     const ratios = this.readGroupRatios() || {};
     const cacheStats = this.readCacheStats(windowSec);
+    const reqStats = this.readRequestStats(windowSec);
     const cacheOutOfWindow = cacheStats.outOfWindow === true;
     const now = Date.now();
     const winStart = now - windowSec * 1000;
@@ -667,7 +750,12 @@ export class Monitor {
         events.push(...aggEvents.reverse());
       }
 
-      const uptime = checks ? Math.round((okSum / checks) * 1000) / 10 : null;
+      const probeUptime = checks ? Math.round((okSum / checks) * 1000) / 10 : null;
+      // 展示口径：真实请求优先（成功/上游失败），无请求流量时回退到探测连通率
+      const req = reqStats[name];
+      const requestUptime = req && req.total ? req.uptime : null;
+      const uptime = requestUptime !== null ? requestUptime : probeUptime;
+      const uptimeSource = requestUptime !== null ? 'request' : probeUptime !== null ? 'probe' : null;
       // 状态徽章口径：可用率 ≥70% 健康（绿）/ ≥30% 需关注（黄）/ <30% 异常（红）
       let state = 'unknown';
       if (!channels.length) state = 'empty';
@@ -692,6 +780,12 @@ export class Monitor {
         modelCount: modelList.length,
         models: modelList,
         uptime,
+        uptimeSource,
+        probeUptime,
+        requestUptime,
+        requestSamples: req?.total ?? 0,
+        requestOk: req?.ok ?? 0,
+        requestFail: req?.fail ?? 0,
         avgMs: msChecks ? Math.round(msSum / msChecks) : null,
         firstTokenMs: cacheOutOfWindow ? null : cs?.firstTokenMs ?? null,
         cacheRate: cacheOutOfWindow ? null : cs?.cacheRate ?? null,
@@ -709,12 +803,20 @@ export class Monitor {
 
     let gChecks = 0;
     let gOk = 0;
+    let rTotal = 0;
+    let rOk = 0;
     for (const g of groups) {
-      if (g.uptime !== null && g.checks) {
+      if (g.probeUptime !== null && g.checks) {
         gChecks += g.checks;
-        gOk += (g.uptime / 100) * g.checks;
+        gOk += (g.probeUptime / 100) * g.checks;
+      }
+      if (g.requestUptime !== null && g.requestSamples) {
+        rTotal += g.requestSamples;
+        rOk += (g.requestUptime / 100) * g.requestSamples;
       }
     }
+    const probeOverall = gChecks ? Math.round((gOk / gChecks) * 1000) / 10 : null;
+    const requestOverall = rTotal ? Math.round((rOk / rTotal) * 1000) / 10 : null;
     return {
       updatedAt: now,
       windowKey,
@@ -728,7 +830,11 @@ export class Monitor {
         healthy: groups.filter((g) => g.state === 'ok').length,
         warn: groups.filter((g) => g.state === 'warn').length,
         down: groups.filter((g) => g.state === 'down').length,
-        uptime: gChecks ? Math.round((gOk / gChecks) * 1000) / 10 : null,
+        uptime: requestOverall !== null ? requestOverall : probeOverall,
+        uptimeSource: requestOverall !== null ? 'request' : probeOverall !== null ? 'probe' : null,
+        requestUptime: requestOverall,
+        requestSamples: rTotal,
+        probeUptime: probeOverall,
         cacheRate: cacheStats.global?.cacheRate ?? null,
         cacheSamples: cacheStats.global?.samples ?? 0,
         cacheOutOfWindow,

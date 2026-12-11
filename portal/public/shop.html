@@ -1,0 +1,606 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>分组广场 · 本地 API 聚合站</title>
+<style>
+  :root{
+    --bg:#f6f7f9; --panel:#fff; --line:#e8eaee; --text:#1b1f24; --muted:#8a94a1;
+    --accent:#111827; --green:#16a34a; --amber:#f59e0b; --red:#dc2626; --blue:#2563eb;
+    --shadow:0 1px 2px rgba(16,24,40,.04),0 4px 14px rgba(16,24,40,.05);
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);
+    font:13px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+  .wrap{max-width:1240px;margin:0 auto;padding:0 20px}
+  header{position:sticky;top:0;z-index:30;background:rgba(246,247,249,.92);backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
+  .bar{display:flex;align-items:center;gap:16px;height:56px}
+  .logo{display:flex;align-items:center;gap:8px;font-weight:800;font-size:14px;white-space:nowrap}
+  .logo i{display:grid;place-items:center;width:24px;height:24px;border-radius:7px;
+    background:linear-gradient(135deg,#111827,#374151);color:#fff;font-style:normal;font-size:12px}
+  nav{display:flex;gap:2px}
+  nav a{padding:6px 12px;border-radius:8px;color:var(--muted);font-weight:600;font-size:12.5px;cursor:pointer;text-decoration:none}
+  nav a.on{background:#111827;color:#fff}
+  nav a:hover:not(.on){background:#eceef2;color:var(--text)}
+  .spacer{flex:1}
+  .muted{color:var(--muted)}
+  .btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:32px;padding:0 13px;
+    border-radius:8px;border:1px solid var(--line);background:var(--panel);color:var(--text);
+    cursor:pointer;font-size:12.5px;font-weight:600;white-space:nowrap}
+  .btn:hover{background:#f3f4f6}
+  .btn.dark{background:#111827;border-color:#111827;color:#fff}
+  .btn.dark:hover{filter:brightness(1.15)}
+  .btn.sm{height:27px;padding:0 9px;font-size:11.5px;border-radius:7px}
+  .btn.ghost{border-color:transparent;background:transparent;color:var(--muted)}
+  .btn.ghost:hover{background:#eceef2;color:var(--text)}
+  /* 视图 */
+  .view{display:none;padding:18px 0 60px}
+  .view.on{display:block}
+  /* 厂商卡 */
+  .vendors{display:flex;gap:10px;overflow-x:auto;padding:2px 0 10px;scrollbar-width:thin}
+  .vc{flex:0 0 auto;min-width:118px;background:var(--panel);border:1px solid var(--line);border-radius:12px;
+    padding:10px 12px;cursor:pointer;box-shadow:var(--shadow);transition:.12s}
+  .vc:hover{border-color:#cfd6df}
+  .vc.on{border-color:#111827;box-shadow:0 0 0 1px #111827}
+  .vc .vtop{display:flex;align-items:center;gap:7px;font-weight:700;font-size:12.5px}
+  .vlogo{display:grid;place-items:center;width:20px;height:20px;border-radius:50%;font-size:10px;font-weight:900}
+  .vc .vnum{margin-top:6px;font-size:13px;font-weight:700;font-variant-numeric:tabular-nums}
+  .vc .vsub{font-size:10.5px;color:var(--muted)}
+  /* 统计条 */
+  .statbar{display:flex;align-items:center;gap:20px;flex-wrap:wrap;background:var(--panel);border:1px solid var(--line);
+    border-radius:12px;padding:12px 16px;box-shadow:var(--shadow);margin-bottom:12px}
+  .ring{display:flex;align-items:center;gap:10px}
+  .ring svg{width:38px;height:38px}
+  .ring .rv{font-size:13px;font-weight:800;font-variant-numeric:tabular-nums}
+  .ring .rl{font-size:10.5px;color:var(--muted)}
+  .dotstat{display:flex;align-items:center;gap:14px;font-size:11.5px;flex-wrap:wrap}
+  .dotstat b{font-variant-numeric:tabular-nums}
+  .dot{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:4px;vertical-align:1px}
+  /* 工具栏 */
+  .tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+  .tabs{display:inline-flex;background:#e9ebef;border-radius:9px;padding:2px}
+  .tabs button{border:0;background:transparent;color:var(--muted);font-size:11.5px;font-weight:700;
+    padding:4px 10px;border-radius:7px;cursor:pointer}
+  .tabs button.on{background:#fff;color:var(--text);box-shadow:0 1px 2px rgba(0,0,0,.06)}
+  select,input[type=text],input[type=number],input[type=password]{
+    height:32px;border-radius:8px;border:1px solid var(--line);background:var(--panel);
+    padding:0 9px;font-size:12.5px;color:var(--text);outline:none}
+  select:focus,input:focus{border-color:#9aa4b2}
+  .search{position:relative}
+  .search input{padding-left:28px;width:200px}
+  .search svg{position:absolute;left:8px;top:9px;opacity:.5}
+  .chk{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--muted);cursor:pointer;user-select:none}
+  /* 智能分组条 */
+  .smart{display:flex;align-items:center;gap:12px;background:linear-gradient(90deg,#f3f6ff,#f7f8fa);
+    border:1px solid #e3e8f3;border-radius:12px;padding:11px 15px;margin-bottom:12px}
+  .smart .ic{display:grid;place-items:center;width:30px;height:30px;border-radius:9px;background:#111827;color:#fff;font-size:13px}
+  .smart .t1{font-weight:800;font-size:13px}
+  .smart .t2{font-size:11.5px;color:var(--muted)}
+  /* 卡片 */
+  .grid{display:grid;gap:12px;grid-template-columns:repeat(auto-fill,minmax(292px,1fr))}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:13px;padding:13px 14px;
+    display:flex;flex-direction:column;gap:9px;box-shadow:var(--shadow);transition:.12s}
+  .card:hover{border-color:#cfd6df;transform:translateY(-1px)}
+  .chead{display:flex;align-items:flex-start;gap:8px}
+  .cname{font-weight:800;font-size:14px;line-height:1.3;word-break:break-all}
+  .cratio{margin-left:auto;font-weight:800;font-size:13px;color:#0f766e;background:#ecfdf5;
+    border:1px solid #d1fae5;border-radius:7px;padding:1px 7px;font-variant-numeric:tabular-nums;white-space:nowrap}
+  .tags{display:flex;gap:4px;flex-wrap:wrap}
+  .tag{font-size:10px;font-weight:700;border-radius:5px;padding:1px 5px;border:1px solid var(--line);color:var(--muted);background:#fafbfc}
+  .desc{font-size:11.5px;color:var(--muted);min-height:16px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .mid{display:flex;gap:10px;align-items:center}
+  .thumb{width:56px;height:44px;border-radius:8px;background:linear-gradient(135deg,#eef2ff,#dbeafe);
+    display:grid;place-items:center;font-size:16px;flex:0 0 auto}
+  .kvs{flex:1;display:grid;grid-template-columns:1fr 1fr;gap:2px 10px;font-size:11px}
+  .kv{display:flex;justify-content:space-between;gap:6px}
+  .kv span{color:var(--muted)}
+  .kv b{font-variant-numeric:tabular-nums}
+  .state{display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:700}
+  .bars{display:flex;gap:2px;align-items:flex-end;height:22px}
+  .bars i{flex:1;min-width:2px;border-radius:2px;background:#22c55e;display:block}
+  .bars i.w{background:#f59e0b}
+  .bars i.b{background:#ef4444}
+  .note{font-size:11px;color:var(--muted);display:flex;gap:6px;align-items:flex-start}
+  .note .tag{flex:0 0 auto}
+  .cfoot{display:flex;align-items:center;gap:6px;margin-top:auto;padding-top:2px}
+  .price{font-size:11px;color:var(--muted);flex:1}
+  .price b{color:#0f766e;font-size:12px;font-variant-numeric:tabular-nums}
+  .empty{padding:50px 0;text-align:center;color:var(--muted)}
+  /* 密钥页 */
+  .entry{display:flex;align-items:center;gap:10px;background:var(--panel);border:1px solid var(--line);
+    border-radius:12px;padding:11px 15px;box-shadow:var(--shadow);font-size:12px;flex-wrap:wrap}
+  .entry code{background:#f3f4f6;border-radius:6px;padding:2px 7px;font-family:ui-monospace,Consolas,monospace;font-size:11.5px}
+  .lane{font-size:11px;color:var(--muted);border:1px dashed var(--line);border-radius:6px;padding:1px 6px}
+  table{width:100%;border-collapse:collapse;font-size:12px;background:var(--panel)}
+  th{text-align:left;color:var(--muted);font-weight:700;font-size:11px;padding:9px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
+  td{padding:9px 8px;border-bottom:1px solid var(--line);vertical-align:middle}
+  td.mono{font-family:ui-monospace,Consolas,monospace;font-size:11px;color:#0f766e;word-break:break-all;max-width:240px}
+  .tagok{color:var(--green);border-color:#bbf7d0;background:#f0fdf4}
+  .tagoff{color:var(--muted);background:#f3f4f6}
+  /* 弹窗 */
+  .mask{position:fixed;inset:0;background:rgba(15,23,42,.45);display:none;align-items:flex-start;
+    justify-content:center;z-index:60;padding:36px 16px;overflow:auto}
+  .mask.on{display:flex}
+  .modal{width:min(860px,100%);background:var(--panel);border-radius:16px;padding:20px 22px;
+    box-shadow:0 30px 80px rgba(0,0,0,.25)}
+  .modal h3{margin:0 0 3px;font-size:16px}
+  .modal .sub{color:var(--muted);font-size:12px;margin-bottom:14px}
+  .modal .x{float:right;border:0;background:none;font-size:18px;color:var(--muted);cursor:pointer;line-height:1}
+  .src{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px}
+  .src button{border:1px solid var(--line);background:var(--panel);border-radius:8px;padding:5px 9px;
+    font-size:11.5px;font-weight:600;color:var(--muted);cursor:pointer}
+  .src button.on{border-color:#111827;background:#111827;color:#fff}
+  .field{display:flex;flex-direction:column;gap:5px;margin-bottom:10px}
+  .field label{font-size:11.5px;color:var(--muted);font-weight:600}
+  .row2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  .row3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px}
+  .gtable{max-height:260px;overflow:auto;border:1px solid var(--line);border-radius:10px}
+  .gtable table{font-size:11.5px}
+  .gtable tr.on{background:#f5f8ff}
+  .gtable td{padding:7px 8px}
+  .gtable .gname{font-weight:700}
+  .gtable .gdesc{font-size:10.5px;color:var(--muted);max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .opts{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}
+  .opt{border:1px solid var(--line);border-radius:8px;padding:5px 9px;font-size:11.5px;background:var(--panel);cursor:pointer}
+  .keyout{background:#0f172a;color:#a7f3d0;border-radius:9px;padding:10px 12px;font-family:ui-monospace,Consolas,monospace;
+    font-size:11.5px;word-break:break-all}
+  pre{background:#0f172a;color:#cbd5e1;border-radius:9px;padding:11px;overflow:auto;font-size:11px;margin:8px 0 0}
+  .err{color:var(--red);font-size:12px;min-height:16px}
+  footer{color:var(--muted);font-size:11px;text-align:center;padding:26px 0}
+  @media(max-width:640px){.row2,.row3{grid-template-columns:1fr}.search input{width:130px}}
+</style>
+</head>
+<body>
+<header><div class="wrap bar">
+  <div class="logo"><i>◈</i> 本地 API 聚合站</div>
+  <nav><a id="navPlaza" class="on">分组广场</a><a id="navKeys">API 密钥</a></nav>
+  <div class="spacer"></div>
+  <span class="muted" id="updated" style="font-size:11.5px"></span>
+  <button class="btn ghost sm" id="btnRefresh">刷新</button>
+</div></header>
+
+<div class="wrap">
+  <!-- 广场 -->
+  <section class="view on" id="viewPlaza">
+    <div class="vendors" id="vendors"></div>
+    <div class="statbar">
+      <div class="ring">
+        <svg viewBox="0 0 40 40"><circle cx="20" cy="20" r="16" fill="none" stroke="#eef1f4" stroke-width="4"/>
+          <circle id="ringArc" cx="20" cy="20" r="16" fill="none" stroke="#22c55e" stroke-width="4"
+            stroke-linecap="round" stroke-dasharray="0 100" transform="rotate(-90 20 20)"/></svg>
+        <div><div class="rv" id="ringVal">—</div><div class="rl" id="ringLbl">2h 健康</div></div>
+      </div>
+      <div style="font-size:11.5px"><b id="probePass">—</b> <span class="muted">探测通过</span></div>
+      <div style="font-size:11.5px"><b id="recommend">—</b> <span class="muted">平台推荐</span></div>
+      <div class="dotstat" id="dotstat"></div>
+      <div class="spacer"></div>
+      <div class="muted" id="boardTime" style="font-size:11px"></div>
+      <button class="btn ghost sm">░ 数据看板</button>
+    </div>
+    <div class="tools">
+      <div class="tabs" id="winTabs">
+        <button data-win="1h">1h</button><button data-win="6h">6h</button>
+        <button data-win="12h" class="on">12h</button><button data-win="24h">24h</button>
+      </div>
+      <select id="sortSel">
+        <option value="comprehensive">综合推荐</option>
+        <option value="ratio">倍率最低</option>
+        <option value="uptime">成功率最高</option>
+        <option value="ft">首字最快</option>
+        <option value="cache">缓存命中最高</option>
+        <option value="models">模型最多</option>
+      </select>
+      <div class="search"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3-3"/></svg>
+        <input id="q" type="text" placeholder="搜索分组或模型…" /></div>
+      <label class="chk"><input type="checkbox" id="onlyOk" /> 只看可用</label>
+      <div class="spacer"></div>
+      <span class="muted" id="countLbl" style="font-size:11.5px"></span>
+    </div>
+    <div class="smart">
+      <div class="ic">⚡</div>
+      <div><div class="t1">智能分组 <span class="tag" style="color:#b45309;background:#fffbeb;border-color:#fde68a">平台推荐 · 按策略路由</span></div>
+        <div class="t2">一次选多个分组，按价格、成功率或缓存命中率优先路由，候选全挂自动降级</div></div>
+      <div class="spacer"></div>
+      <button class="btn dark" id="smartCreate">创建 API 密钥</button>
+    </div>
+    <div class="grid" id="grid"></div>
+    <footer>本地 API 聚合站 · 分组广场 · 数据每 180 秒自动探测</footer>
+  </section>
+
+  <!-- 密钥 -->
+  <section class="view" id="viewKeys">
+    <div style="display:flex;align-items:center;gap:10px;margin-bottom:12px">
+      <h2 style="margin:0;font-size:17px">API 密钥</h2>
+      <div class="spacer"></div>
+      <button class="btn ghost sm" id="keysReload">刷新</button>
+      <button class="btn dark" id="createKey">＋ 创建 API 密钥</button>
+    </div>
+    <div class="entry">
+      <b>API 请求入口</b>
+      <code id="apiBase">http://127.0.0.1:3000/v1</code>
+      <button class="btn sm" id="copyBase">复制</button>
+      <span class="lane">默认线路 ×1.000</span>
+      <div class="spacer"></div>
+      <span class="muted">兼容 OpenAI SDK：Base URL 填上面地址，Key 填生成的 sk-…</span>
+    </div>
+    <div class="field" style="margin-top:14px"><label>管理口令（查看/管理密钥需要）</label>
+      <div style="display:flex;gap:8px"><input type="password" id="adminKeyInput" placeholder="见启动日志：管理口令 xxxxxx" style="width:280px" />
+      <button class="btn" id="unlock">解锁</button></div></div>
+    <div id="keysTable"></div>
+    <footer>本地 API 聚合站 · API 密钥</footer>
+  </section>
+</div>
+
+<!-- 创建密钥 -->
+<div class="mask" id="createMask">
+  <div class="modal">
+    <button class="x" data-close="createMask">×</button>
+    <h3>创建 API 密钥</h3>
+    <div class="sub">通过提供必要信息添加新的 API 密钥。多选分组即为智能分组（自动降级）。</div>
+    <div class="src" id="srcTabs"></div>
+    <div class="row2">
+      <div class="field"><label>名称</label><input type="text" id="kName" placeholder="如 我的主力密钥" /></div>
+      <div class="field"><label>排序策略（智能分组生效）</label>
+        <select id="kStrategy">
+          <option value="ratio">按倍率（用户视角，最低优先）</option>
+          <option value="price">按价格（分组倍率，最低优先）</option>
+          <option value="cache">按缓存命中率（最高优先）</option>
+        </select></div>
+    </div>
+    <div class="field" style="margin-bottom:6px"><label>选择分组 <span id="selCount" class="muted">已选 0 个</span></label>
+      <div class="gtable"><table>
+        <thead><tr><th style="width:26px"></th><th>分组</th><th>倍率</th><th>成功率</th><th>首字</th><th>缓存率</th><th>模型</th></tr></thead>
+        <tbody id="gtbody"></tbody>
+      </table></div>
+    </div>
+    <div class="opts">
+      <div class="opt" id="optExpire">过期：永不</div>
+      <div class="opt" id="optQuota">额度：无限制</div>
+      <div class="opt" id="optIp">IP：不限</div>
+      <div class="opt" id="optModels">模型：全部</div>
+    </div>
+    <div class="row3">
+      <div class="field" id="fExpire" style="display:none"><label>有效期（天）</label><input type="number" id="kDays" min="0" value="0" /></div>
+      <div class="field" id="fQuota" style="display:none"><label>额度（美元）</label><input type="number" id="kDollars" min="0" value="10" /></div>
+      <div class="field" id="fIp" style="display:none"><label>IP 白名单（逗号分隔）</label><input type="text" id="kIps" placeholder="1.1.1.1,2.2.2.0" /></div>
+    </div>
+    <div class="field" id="fModels" style="display:none"><label>模型白名单（不选=全部）</label>
+      <div class="tags" id="kModelPicker" style="max-height:100px;overflow:auto;padding:2px 0"></div></div>
+    <div class="row2">
+      <div class="field"><label>管理口令</label><input type="password" id="kAdmin" placeholder="见启动日志" /></div>
+      <div class="field"><label>一次生成数量（1–10）</label><input type="number" id="kCount" min="1" max="10" value="1" /></div>
+    </div>
+    <div class="err" id="kErr"></div>
+    <div style="display:flex;gap:8px;margin-top:6px">
+      <button class="btn dark" id="kGen">创建 API 密钥</button>
+      <button class="btn" data-close="createMask">取消</button>
+    </div>
+    <div id="kResult" style="display:none;margin-top:14px">
+      <div class="field"><label>已生成（请保存，密钥页可再查看）</label><div id="kOuts"></div></div>
+      <pre id="kCurl"></pre>
+    </div>
+  </div>
+</div>
+
+<script>
+const VM = {
+  OpenAI:{l:'AI',c:'#10a37f'}, Anthropic:{l:'A',c:'#d97757'}, xAI:{l:'𝕏',c:'#111827'},
+  Google:{l:'G',c:'#4285f4'}, DeepSeek:{l:'DS',c:'#4d6bfe'}, Zhipu:{l:'智',c:'#2563eb'},
+  Moonshot:{l:'K',c:'#7c3aed'}, Qwen:{l:'Q',c:'#a21caf'}, ByteDance:{l:'豆',c:'#0891b2'},
+  MiniMax:{l:'M',c:'#e11d48'}, Xiaomi:{l:'米',c:'#ea580c'}, SenseNova:{l:'SN',c:'#059669'},
+  Baidu:{l:'B',c:'#2563eb'}, Tencent:{l:'T',c:'#0d9488'}, Meta:{l:'L',c:'#0f766e'},
+  Mistral:{l:'Mi',c:'#b45309'}, Custom:{l:'C',c:'#6b7280'}, '其它':{l:'·',c:'#6b7280'}
+};
+const ORDER = ['OpenAI','Anthropic','xAI','Google','DeepSeek','Zhipu','Moonshot','Qwen','ByteDance','MiniMax','Xiaomi','SenseNova','Baidu','Tencent','Meta','Mistral','Custom','其它'];
+const $ = (id)=>document.getElementById(id);
+const esc = (s)=>String(s??'').replace(/[&<>"']/g,(c)=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const pct = (v)=>v==null?'—':v+'%';
+const color = (v)=>v==null?'#8a94a1':v>=70?'#16a34a':v>=30?'#f59e0b':'#dc2626';
+let DATA=null, WIN='12h', VENDOR='all', PICKED=new Set(), Q='', ONLY_OK=false;
+
+async function load(){
+  try{
+    const r = await fetch('/api/shop/channels?window='+WIN);
+    DATA = await r.json();
+    renderVendors(); renderStats(); renderGrid();
+    $('updated').textContent = '更新于 ' + new Date(DATA.updatedAt).toLocaleTimeString('zh-CN',{hour12:false});
+  }catch(e){ $('grid').innerHTML = '<div class="empty">加载失败：'+esc(e.message)+'</div>'; }
+}
+
+function vendorStats(){
+  const m = new Map();
+  for(const g of DATA.groups){
+    if(!m.has(g.vendor)) m.set(g.vendor,{total:0,ok:0});
+    const v=m.get(g.vendor); v.total++; if(g.uptime!=null&&g.uptime>=70) v.ok++;
+  }
+  return m;
+}
+function renderVendors(){
+  const m = vendorStats();
+  const vs = [...m.keys()].sort((a,b)=>ORDER.indexOf(a)-ORDER.indexOf(b));
+  let html = `<div class="vc ${VENDOR==='all'?'on':''}" data-v="all"><div class="vtop"><span class="vlogo" style="background:#11182711;color:#111827">全</span>全部</div>
+    <div class="vnum">${[...m.values()].reduce((s,x)=>s+x.ok,0)}<span class="muted" style="font-size:11px">可用/共${[...m.values()].reduce((s,x)=>s+x.total,0)}</span></div>
+    <div class="vsub">所有厂商分组</div></div>`;
+  for(const v of vs){
+    const s=m.get(v), vm=VM[v]||VM['其它'];
+    html += `<div class="vc ${VENDOR===v?'on':''}" data-v="${esc(v)}">
+      <div class="vtop"><span class="vlogo" style="background:${vm.c}22;color:${vm.c}">${vm.l}</span>${esc(v)}</div>
+      <div class="vnum">${s.ok}<span class="muted" style="font-size:11px">可用/共${s.total}</span></div>
+      <div class="vsub">共 ${s.total} 组，当前 ${s.ok} 组可用</div></div>`;
+  }
+  $('vendors').innerHTML = html;
+  $('vendors').querySelectorAll('.vc').forEach(el=>el.onclick=()=>{ VENDOR=el.dataset.v; renderVendors(); renderGrid(); });
+}
+
+function renderStats(){
+  const s = DATA.stats || {};
+  const uptime = s.uptime;
+  $('ringVal').textContent = pct(uptime);
+  $('ringLbl').textContent = WIN+' 健康';
+  const dash = uptime==null?0:Math.max(0,Math.min(100,uptime));
+  $('ringArc').setAttribute('stroke-dasharray', `${dash.toFixed(1)} 100`);
+  $('ringArc').setAttribute('stroke', color(uptime));
+  $('probePass').textContent = s.probes ?? '—';
+  $('recommend').textContent = s.healthy ?? '—';
+  $('dotstat').innerHTML = `
+    <span><i class="dot" style="background:var(--green)"></i>正常 <b>${s.healthy??0}</b></span>
+    <span><i class="dot" style="background:var(--amber)"></i>偶发波动 <b>${s.warn??0}</b></span>
+    <span><i class="dot" style="background:var(--red)"></i>需要关注 <b>${s.down??0}</b></span>
+    <span><i class="dot" style="background:#cbd5e1"></i>暂无数据 <b>${s.none??0}</b></span>`;
+  $('boardTime').textContent = new Date(DATA.updatedAt).toLocaleString('zh-CN',{hour12:false});
+}
+
+function sortedGroups(){
+  let gs = DATA.groups.filter(g=>{
+    if(VENDOR!=='all' && g.vendor!==VENDOR) return false;
+    if(ONLY_OK && !(g.uptime!=null&&g.uptime>=70)) return false;
+    if(Q){ const s=Q.toLowerCase(); if(!(g.name.toLowerCase().includes(s)||g.models.some(m=>m.toLowerCase().includes(s)))) return false; }
+    return true;
+  });
+  const key = $('sortSel').value;
+  const cmp = {
+    comprehensive:(a,b)=>((b.uptime??0)*1.2+(b.cacheRate??0)*0.3+(b.modelCount??0)*0.2)-((a.uptime??0)*1.2+(a.cacheRate??0)*0.3+(a.modelCount??0)*0.2),
+    ratio:(a,b)=>((a.ratio??99)-(b.ratio??99)),
+    uptime:(a,b)=>((b.uptime??-1)-(a.uptime??-1)),
+    ft:(a,b)=>((a.firstTokenMs??99999)-(b.firstTokenMs??99999)),
+    cache:(a,b)=>((b.cacheRate??-1)-(a.cacheRate??-1)),
+    models:(a,b)=>((b.modelCount??0)-(a.modelCount??0))
+  }[key];
+  return gs.sort(cmp);
+}
+
+function bars(recent){
+  const arr=(recent||[]).slice(-20);
+  if(!arr.length) return '<div class="bars">'+Array.from({length:20}).map(()=>'<i style="height:6px;background:#e5e7eb"></i>').join('')+'</div>';
+  return '<div class="bars">'+arr.map(e=>{
+    const rate=e.total?e.okN/e.total:0;
+    const cls=rate>=0.99?'':rate>0?' w':' b';
+    return `<i class="${cls}" style="height:${Math.max(4,Math.round(rate*22))}px" title="${new Date(e.t).toLocaleTimeString()} ${e.okN}/${e.total}"></i>`;
+  }).join('')+'</div>';
+}
+
+function renderGrid(){
+  const gs = sortedGroups();
+  const cheapest = [...gs].filter(g=>g.ratio!=null).sort((a,b)=>a.ratio-b.ratio)[0];
+  $('countLbl').textContent = `共 ${gs.length} 组`;
+  $('grid').innerHTML = gs.map(g=>{
+    const vm=VM[g.vendor]||VM['其它'];
+    const state = g.uptime==null?['#8a94a1','暂无数据']:g.uptime>=70?['#16a34a','正常']:g.uptime>=30?['#f59e0b','偶发波动']:['#dc2626','需要关注'];
+    const price = g.priceRep;
+    const ft = g.firstTokenMs==null?'—':(Math.round(g.firstTokenMs/100)/10)+'s';
+    const best = g===cheapest;
+    return `<div class="card">
+      <div class="chead">
+        <div style="min-width:0">
+          <div class="cname">${esc(g.name)} ${best?'<span class="tag" style="color:#b45309;background:#fffbeb;border-color:#fde68a">最省</span>':''}</div>
+          <div class="tags" style="margin-top:4px">
+            <span class="tag">${esc(g.vendor)}</span>
+            <span class="tag">${g.modelCount} 模型</span>
+            <span class="tag">渠道 ${g.channelEnabled}/${g.channelTotal}</span>
+          </div>
+        </div>
+        <div class="cratio">${g.ratio==null?'—':g.ratio+'×'}</div>
+      </div>
+      <div class="desc" title="${esc(g.models.slice(0,8).join(' · '))}">${esc(g.models.slice(0,4).join(' · ')||'—')}</div>
+      <div class="mid">
+        <div class="thumb">${vm.l}</div>
+        <div class="kvs">
+          <div class="kv"><span>状态</span><span class="state" style="color:${state[0]}"><i class="dot" style="background:${state[0]}"></i>${state[1]}</span></div>
+          <div class="kv"><span>成功率</span><b style="color:${color(g.uptime)}">${pct(g.uptime)}</b></div>
+          <div class="kv"><span>缓存命中</span><b>${g.cacheRate==null?'—':g.cacheRate+'%'}</b></div>
+          <div class="kv"><span>首字</span><b>${ft}</b></div>
+          <div class="kv"><span>探测延迟</span><b>${g.avgMs==null?'—':g.avgMs+'ms'}</b></div>
+          <div class="kv"><span>探测次数</span><b>${g.checks ?? 0}</b></div>
+        </div>
+      </div>
+      ${bars(g.recent)}
+      <div class="note">
+        <span class="tag">${price?'代表价':'倍率'}</span>
+        <span>${price?('输入 $'+price.inputPerM.toFixed(3)+' / 1M（'+esc(price.model)+'）'+(price.isDefault?' · 默认倍率':'')):('×'+ (g.ratio??'-'))}</span>
+      </div>
+      <div class="cfoot">
+        <div class="price">${g.lastCheckAt?'探针 '+new Date(g.lastCheckAt).toLocaleTimeString('zh-CN',{hour12:false}):'未探测'}</div>
+        <button class="btn sm" data-detail="${esc(g.name)}">模型</button>
+        <button class="btn dark sm" data-use="${esc(g.name)}">使用此分组</button>
+      </div>
+    </div>`;
+  }).join('') || '<div class="empty">没有匹配的分组</div>';
+}
+
+/* ===== 密钥页 ===== */
+function showView(v){
+  $('viewPlaza').classList.toggle('on', v==='plaza');
+  $('viewKeys').classList.toggle('on', v==='keys');
+  $('navPlaza').classList.toggle('on', v==='plaza');
+  $('navKeys').classList.toggle('on', v==='keys');
+  if(v==='keys') loadKeys();
+}
+$('navPlaza').onclick=()=>showView('plaza');
+$('navKeys').onclick=()=>showView('keys');
+
+let KEYS=null;
+async function loadKeys(){
+  const admin = localStorage.getItem('shopAdmin')||'';
+  if(admin) $('adminKeyInput').value = admin;
+  if(!admin){ $('keysTable').innerHTML='<div class="empty">输入管理口令后可查看与管理密钥</div>'; return; }
+  try{
+    const r = await fetch('/api/shop/keys',{headers:{'x-shop-key':admin}});
+    const j = await r.json();
+    if(!j.ok) throw new Error(j.error||'口令错误');
+    KEYS=j.keys; renderKeys();
+  }catch(e){ $('keysTable').innerHTML='<div class="empty">'+esc(e.message)+'</div>'; }
+}
+function renderKeys(){
+  if(!KEYS?.length){ $('keysTable').innerHTML='<div class="empty"><div style="font-weight:700;color:var(--text)">未找到 API 密钥</div><div>没有可用的 API 密钥。创建您的第一个 API 密钥即可开始使用。</div></div>'; return; }
+  $('keysTable').innerHTML = '<table style="margin-top:8px;border-radius:10px;overflow:hidden"><thead><tr>'+
+    '<th>名称</th><th>分组</th><th>额度</th><th>已用</th><th>状态</th><th>密钥</th><th>操作</th></tr></thead><tbody>'+
+    KEYS.map(k=>`<tr>
+      <td style="font-weight:600">${esc(k.name)}</td>
+      <td>${esc(k.group)}</td>
+      <td>${k.unlimited?'无限制':'$'+(k.remainQuota/500000).toFixed(2)}</td>
+      <td>$${(k.usedQuota/500000).toFixed(3)}</td>
+      <td>${k.status===1?'<span class="tag tagok">启用</span>':'<span class="tag tagoff">停用</span>'}</td>
+      <td class="mono">${esc(k.key)}</td>
+      <td style="white-space:nowrap">
+        <button class="btn sm" onclick="copyText('${k.key}')">复制</button>
+        <button class="btn sm" onclick="toggleKey(${k.id},${k.status===1?0:1})">${k.status===1?'禁用':'启用'}</button>
+        <button class="btn sm" style="color:var(--red)" onclick="delKey(${k.id})">删除</button>
+      </td></tr>`).join('')+'</tbody></table>';
+}
+function copyText(t){ navigator.clipboard.writeText(t).then(()=>alert('已复制')); }
+async function toggleKey(id,status){
+  const admin=localStorage.getItem('shopAdmin')||'';
+  const r=await fetch('/api/shop/keys/status',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({adminKey:admin,id,status})});
+  const j=await r.json(); if(!j.ok) return alert(j.error||'操作失败'); loadKeys();
+}
+async function delKey(id){
+  if(!confirm('删除后该密钥立即失效，确定？')) return;
+  const admin=localStorage.getItem('shopAdmin')||'';
+  const r=await fetch('/api/shop/keys/'+id,{method:'DELETE',headers:{'x-shop-key':admin}});
+  const j=await r.json(); if(!j.ok) return alert(j.error||'操作失败'); loadKeys();
+}
+$('unlock').onclick=()=>{ localStorage.setItem('shopAdmin',$('adminKeyInput').value.trim()); loadKeys(); };
+$('keysReload').onclick=loadKeys;
+$('copyBase').onclick=()=>copyText($('apiBase').textContent);
+$('apiBase').textContent = location.protocol+'//'+location.hostname+':3000/v1';
+
+/* ===== 创建密钥弹窗 ===== */
+function openCreate(preselect){
+  PICKED = new Set(preselect?[preselect]:[]);
+  $('kResult').style.display='none'; $('kErr').textContent='';
+  $('kAdmin').value = localStorage.getItem('shopAdmin')||'';
+  renderSrcTabs(); renderGroupTable(); updateSelCount();
+  $('createMask').classList.add('on');
+}
+function renderSrcTabs(){
+  const vs=[...new Set(DATA.groups.map(g=>g.vendor))].sort((a,b)=>ORDER.indexOf(a)-ORDER.indexOf(b));
+  const html = `<button class="on" data-v="all">全部分组 · ${DATA.groups.length}</button>`+
+    vs.map(v=>`<button data-v="${esc(v)}">${esc(v)} · ${DATA.groups.filter(g=>g.vendor===v).length}</button>`).join('');
+  $('srcTabs').innerHTML=html;
+  $('srcTabs').querySelectorAll('button').forEach(b=>b.onclick=()=>{
+    $('srcTabs').querySelectorAll('button').forEach(x=>x.classList.remove('on'));
+    b.classList.add('on'); renderGroupTable(b.dataset.v);
+  });
+}
+function renderGroupTable(vendor='all'){
+  const gs = sortedGroups().filter(g=>vendor==='all'||g.vendor===vendor);
+  $('gtbody').innerHTML = gs.map(g=>{
+    const on = PICKED.has(g.name);
+    const ft = g.firstTokenMs==null?'—':(Math.round(g.firstTokenMs/100)/10)+'s';
+    return `<tr class="${on?'on':''}" data-g="${esc(g.name)}">
+      <td><input type="checkbox" ${on?'checked':''} /></td>
+      <td><div class="gname">${esc(g.name)}</div><div class="gdesc">${esc(g.models.slice(0,5).join(' · ')||'—')}</div></td>
+      <td>${g.ratio==null?'—':g.ratio+'×'}</td>
+      <td style="color:${color(g.uptime)}">${pct(g.uptime)}</td>
+      <td>${ft}</td>
+      <td>${g.cacheRate==null?'—':g.cacheRate+'%'}</td>
+      <td>${g.modelCount}</td></tr>`;
+  }).join('');
+  $('gtbody').querySelectorAll('tr').forEach(tr=>tr.onclick=(e)=>{
+    const name=tr.dataset.g;
+    if(PICKED.has(name)) PICKED.delete(name); else PICKED.add(name);
+    tr.classList.toggle('on'); tr.querySelector('input').checked=PICKED.has(name);
+    updateSelCount();
+  });
+}
+function updateSelCount(){ $('selCount').textContent = `已选 ${PICKED.size} 个${PICKED.size>1?' · 智能分组':''}`; }
+
+$('optExpire').onclick=()=>{ $('fExpire').style.display='flex'; $('optExpire').style.color='var(--text)'; };
+$('optQuota').onclick=()=>{ $('fQuota').style.display='flex'; $('optQuota').style.color='var(--text)'; };
+$('optIp').onclick=()=>{ $('fIp').style.display='flex'; $('optIp').style.color='var(--text)'; };
+$('optModels').onclick=()=>{
+  $('fModels').style.display='flex';
+  const models=[...new Set(DATA.groups.filter(g=>PICKED.has(g.name)).flatMap(g=>g.models))].slice(0,200);
+  $('kModelPicker').innerHTML = models.map(m=>`<span class="tag" data-m="${esc(m)}" style="cursor:pointer;padding:2px 7px">${esc(m)}</span>`).join('')||'<span class="muted">先选分组</span>';
+  $('kModelPicker').querySelectorAll('[data-m]').forEach(el=>el.onclick=()=>{
+    el.style.background = el.style.background ? '' : '#111827'; el.style.color = el.style.background ? '#fff' : '';
+  });
+};
+
+$('smartCreate').onclick=()=>openCreate(null);
+$('createKey').onclick=()=>openCreate(null);
+$('grid').addEventListener('click',(e)=>{
+  const use=e.target.closest('[data-use]');
+  if(use){ openCreate(use.dataset.use); return; }
+  const det=e.target.closest('[data-detail]');
+  if(det){ const g=DATA.groups.find(x=>x.name===det.dataset.detail); if(g) alert(g.name+'\n\n模型（'+g.modelCount+'）：\n'+g.models.join(', ')); return; }
+});
+
+$('kGen').onclick=async()=>{
+  if(!PICKED.size){ $('kErr').textContent='请至少选择一个分组'; return; }
+  const models=[...$('kModelPicker').querySelectorAll('[data-m]')].filter(el=>el.style.background).map(el=>el.dataset.m);
+  const body={
+    adminKey:$('kAdmin').value.trim(),
+    name:$('kName').value.trim(),
+    groups:[...PICKED],
+    strategy:$('kStrategy').value,
+    unlimited:$('fQuota').style.display!=='flex',
+    dollars:Number($('kDollars').value)||0,
+    expiresDays:Number($('kDays').value)||0,
+    count:Number($('kCount').value)||1,
+    allowIps:$('kIps').value.trim(),
+    modelLimits:models
+  };
+  $('kErr').textContent=''; $('kGen').disabled=true; $('kGen').textContent='创建中…';
+  try{
+    const r=await fetch('/api/shop/keys',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
+    const j=await r.json();
+    if(!j.ok) throw new Error(j.error||'创建失败');
+    localStorage.setItem('shopAdmin',body.adminKey);
+    const keys=j.keys||[j.key];
+    $('kOuts').innerHTML=keys.map(k=>`<div class="keyout" style="margin-bottom:6px">${esc(k.key)}
+      <button class="btn sm" style="margin-left:8px" onclick="copyText('${k.key}')">复制</button></div>`).join('');
+    const model=(DATA.groups.find(g=>g.name===(keys[0].groups||[])[0])?.models||[])[0]||'gpt-4o';
+    $('kCurl').textContent=
+`curl ${location.protocol}//${location.hostname}:3000/v1/chat/completions \\
+  -H "Authorization: Bearer ${keys[0].key}" \\
+  -H "Content-Type: application/json" \\
+  -d '{"model":"${model}","messages":[{"role":"user","content":"hi"}]}'`;
+    $('kResult').style.display='block';
+  }catch(e){ $('kErr').textContent=e.message; }
+  finally{ $('kGen').disabled=false; $('kGen').textContent='创建 API 密钥'; }
+};
+
+/* 初始化 */
+document.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>$(b.dataset.close).classList.remove('on'));
+document.querySelectorAll('.mask').forEach(m=>m.addEventListener('click',(e)=>{ if(e.target===m) m.classList.remove('on'); }));
+// 时间窗口高亮与 WIN 严格同步
+document.querySelectorAll('#winTabs button').forEach(b=>{
+  b.classList.toggle('on', b.dataset.win === WIN);
+  b.onclick=()=>{
+    WIN = b.dataset.win;
+    document.querySelectorAll('#winTabs button').forEach(x=>x.classList.toggle('on', x.dataset.win === WIN));
+    load();
+  };
+});
+$('q').oninput=(e)=>{ Q=e.target.value.trim(); renderGrid(); };
+$('onlyOk').onchange=(e)=>{ ONLY_OK=e.target.checked; renderGrid(); };
+$('sortSel').onchange=()=>renderGrid();
+$('btnRefresh').onclick=()=>{ load(); if($('viewKeys').classList.contains('on')) loadKeys(); };
+
+load();
+setInterval(()=>{ if(!$('createMask').classList.contains('on')) load(); }, 30000);
+</script>
+</body>
+</html>

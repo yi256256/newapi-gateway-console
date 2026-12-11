@@ -7,6 +7,8 @@ import { Monitor, findNewApiDb } from './lib/monitor.mjs';
 import { runProbes, runLoad, probeMeta, normalizeTarget } from './lib/engine.mjs';
 import { ProbeScheduler } from './lib/scheduler.mjs';
 import { Cleaner } from './lib/cleaner.mjs';
+import { Shop } from './lib/shop.mjs';
+import { scoreGroups } from './lib/score.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -42,6 +44,8 @@ const monitor = new Monitor({ rootDir: ROOT, dataDir: DATA, config });
 const scheduler = new ProbeScheduler({ dataDir: DATA, config });
 // 24h 滑动清理：数据库消费日志 + 运行日志文件（由 /api/config 更新 dbPath）
 const cleaner = new Cleaner({ dbPath: config.newApiDb || null, logDir: path.join(ROOT, 'logs') });
+// 渠道广场 + 密钥生成器（删减版前台）
+const shop = new Shop({ monitor, config });
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -163,6 +167,83 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, ...scheduler.snapshot() });
     }
 
+    // ===== 渠道广场（删减版前台）=====
+    if (p === '/api/shop/channels' && req.method === 'GET') {
+      return sendJson(res, 200, { ok: true, ...shop.channels() });
+    }
+    // New API 控制台「分组广场」页的入口（/api/gateway/plaza 代理到这里）
+    if (p === '/api/plaza' && req.method === 'GET') {
+      const windowKey = url.searchParams.get('window') || '24h';
+      const snap = shop.channels(windowKey);
+      const reports = scheduler.latestByGroup();
+      snap.groups = scoreGroups(snap.groups, reports).map((g) => ({
+        ...g,
+        probeModel: scheduler.effectiveModel(g.name),
+      }));
+      return sendJson(res, 200, {
+        ok: true,
+        ...snap,
+        probeReports: reports,
+        probeModel: scheduler.currentModel(),
+        intervalSec: monitor.config.intervalSec || 180,
+        schedulerEnabled: scheduler.cfg().enabled,
+        schedulerIntervalMin: scheduler.cfg().intervalMin,
+      });
+    }
+
+    // 网关侧智能分组用：每分组状态评分（供 AutoGroupStrategy=score 与质量切换）
+    if (p === '/api/group-scores' && req.method === 'GET') {
+      const windowKey = url.searchParams.get('window') || '24h';
+      const snap = shop.channels(windowKey);
+      const reports = scheduler.latestByGroup();
+      const scored = scoreGroups(snap.groups, reports).map((g) => ({
+        name: g.name,
+        vendor: g.vendor,
+        score: g.score,
+        scoreParts: g.scoreParts,
+        uptime: g.uptime,
+        firstTokenMs: g.firstTokenMs,
+        cacheRate: g.cacheRate,
+        probeScore: g.probeScore,
+        ratio: g.ratio,
+        state: g.state,
+        lastCheckAt: g.lastCheckAt,
+      }));
+      return sendJson(res, 200, { ok: true, updatedAt: snap.updatedAt, groups: scored });
+    }
+    if (p === '/api/shop/verify' && req.method === 'POST') {
+      const body = await readBody(req);
+      return sendJson(res, 200, { ok: shop.verify(body.adminKey) });
+    }
+    if (p === '/api/shop/keys' && req.method === 'POST') {
+      const body = await readBody(req);
+      if (!shop.verify(body.adminKey)) return sendJson(res, 403, { ok: false, error: '管理口令错误' });
+      try {
+        const created = shop.createKey(body);
+        return sendJson(res, 200, { ok: true, keys: created, key: created[0] });
+      } catch (e) {
+        return sendJson(res, 400, { ok: false, error: String(e?.message || e) });
+      }
+    }
+    if (p === '/api/shop/keys/status' && req.method === 'POST') {
+      const body = await readBody(req);
+      if (!shop.verify(body.adminKey)) return sendJson(res, 403, { ok: false, error: '管理口令错误' });
+      const ok = shop.setKeyStatus(body.id, !!body.status);
+      return sendJson(res, ok ? 200 : 404, { ok, error: ok ? undefined : '密钥不存在' });
+    }
+    if (p.startsWith('/api/shop/keys/') && req.method === 'DELETE') {
+      const provided = req.headers['x-shop-key'];
+      if (!shop.verify(provided)) return sendJson(res, 403, { ok: false, error: '管理口令错误' });
+      const id = Number(p.slice('/api/shop/keys/'.length));
+      const ok = shop.deleteKey(id);
+      return sendJson(res, ok ? 200 : 404, { ok, error: ok ? undefined : '密钥不存在' });
+    }
+    if (p === '/api/shop/keys' && req.method === 'GET') {
+      const provided = req.headers['x-shop-key'];
+      if (!shop.verify(provided)) return sendJson(res, 403, { ok: false, error: '管理口令错误' });
+      return sendJson(res, 200, { ok: true, keys: shop.listKeys(30) });
+    }
+
     if (p.startsWith('/api/status/probe/') && req.method === 'POST') {
       const id = p.split('/').pop();
       const r = await monitor.probeNow(id);
@@ -255,6 +336,9 @@ const server = http.createServer(async (req, res) => {
 
     if (p.startsWith('/api/')) return sendJson(res, 404, { ok: false, error: 'not found' });
 
+    // 渠道广场页面：/shop → shop.html
+    if (p === '/shop' || p === '/shop/') return serveStatic(req, res, '/shop.html');
+
     return serveStatic(req, res, p);
   } catch (e) {
     if (!res.headersSent) return sendJson(res, 500, { ok: false, error: String(e?.message || e) });
@@ -272,6 +356,10 @@ cleaner.start();
 server.listen(PORT, HOST, () => {
   console.log(`[portal] 聚合门户已启动 http://${HOST === '0.0.0.0' ? '127.0.0.1' : HOST}:${PORT}`);
   console.log(`[portal] New API 数据库：${config.newApiDb || '未找到（可在页面内配置）'}`);
+  // 渠道广场 + 密钥生成器的管理口令（首次启动自动生成并持久化）
+  config.__save = () => saveConfig(config);
+  const shopKey = shop.adminKey();
+  console.log(`[portal] 渠道广场 http://127.0.0.1:${PORT}/shop  · 管理口令 ${shopKey}`);
 });
 
 process.on('SIGINT', () => {

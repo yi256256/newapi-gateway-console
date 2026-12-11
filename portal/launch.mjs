@@ -85,7 +85,12 @@ if (!DEMO_ONLY) {
     process.exit(1);
   }
   console.log(`[1/3] 启动 New API (端口 ${NEW_API_PORT}) …`);
-  launch('new-api', path.join(ROOT, 'new-api.exe'), [], ROOT, { PORT: String(NEW_API_PORT) });
+  launch('new-api', path.join(ROOT, 'new-api.exe'), [], ROOT, {
+    PORT: String(NEW_API_PORT),
+    // 失败请求也写日志（type=5）：分组可用率 = 成功请求 / (成功 + 上游失败)
+    // 默认关闭会导致分母只剩成功数，可用率恒为 100%
+    ERROR_LOG_ENABLED: 'true',
+  });
   const ok = await waitReady(`http://127.0.0.1:${NEW_API_PORT}/api/status`);
   console.log(ok ? '      New API 就绪' : '      New API 启动超时，仍继续启动门户');
 } else {

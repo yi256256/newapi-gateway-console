@@ -1,14 +1,15 @@
 diff --git a/constant/context_key.go b/constant/context_key.go
-index a8c07db..ddeb159 100644
+index a8c07db..4122c54 100644
 --- a/constant/context_key.go
 +++ b/constant/context_key.go
-@@ -21,6 +21,9 @@ const (
+@@ -21,6 +21,10 @@ const (
  	ContextKeyTokenModelLimit        ContextKey = "token_model_limit"
  	ContextKeyTokenCrossGroupRetry   ContextKey = "token_cross_group_retry"
  	ContextKeyTokenAutoGroups        ContextKey = "token_auto_groups"
 +	ContextKeyTokenDegradedGroups    ContextKey = "token_degraded_groups"
 +	ContextKeyTokenAutoFallback      ContextKey = "token_auto_fallback"
 +	ContextKeyTokenAutoGroupStrategy ContextKey = "token_auto_group_strategy"
++	ContextKeyTokenAutoSwitchRule    ContextKey = "token_auto_switch_rule"
  
  	/* channel related keys */
  	ContextKeyChannelId                ContextKey = "channel_id"
@@ -97,7 +98,7 @@ index c6156ce..c40768d 100644
  		decision := service.DecideRelayRetry(c, newAPIError, common.RetryTimes-retryParam.GetRetry())
  		service.RecordPolicyFailure(c, channel.Id, newAPIError, decision)
 diff --git a/controller/token.go b/controller/token.go
-index 13233aa..5d700f7 100644
+index 13233aa..a646982 100644
 --- a/controller/token.go
 +++ b/controller/token.go
 @@ -42,6 +42,9 @@ type tokenRequest struct {
@@ -163,24 +164,26 @@ index 13233aa..5d700f7 100644
  func GetTokenAutoGroups(c *gin.Context) {
  	userGroup, err := getTokenRequestUserGroup(c)
  	if err != nil {
-@@ -362,6 +402,7 @@ func AddToken(c *gin.Context) {
+@@ -362,6 +402,8 @@ func AddToken(c *gin.Context) {
  		Group:              token.Group,
  		CrossGroupRetry:    token.CrossGroupRetry,
  		AutoGroups:         token.AutoGroups,
 +		AutoGroupStrategy:  service.NormalizeAutoGroupStrategy(token.AutoGroupStrategy),
++		AutoSwitchRule:     token.AutoSwitchRule,
  	}
  	cleanToken.AllowUserQuotaQuery = request.AllowUserQuotaQuery == nil || *request.AllowUserQuotaQuery
  	err = cleanToken.Insert()
-@@ -460,6 +501,8 @@ func UpdateToken(c *gin.Context) {
+@@ -460,6 +502,9 @@ func UpdateToken(c *gin.Context) {
  			cleanToken.AllowUserQuotaQuery = *request.AllowUserQuotaQuery
  		}
  		cleanToken.Group = token.Group
 +		cleanToken.AutoFallback = token.AutoFallback
 +		cleanToken.AutoGroupStrategy = service.NormalizeAutoGroupStrategy(token.AutoGroupStrategy)
++		cleanToken.AutoSwitchRule = token.AutoSwitchRule
  		cleanToken.CrossGroupRetry = token.CrossGroupRetry
  		if token.Group != "auto" {
  			cleanToken.CrossGroupRetry = false
-@@ -475,6 +518,10 @@ func UpdateToken(c *gin.Context) {
+@@ -475,6 +520,10 @@ func UpdateToken(c *gin.Context) {
  		common.ApiError(c, err)
  		return
  	}
@@ -191,26 +194,29 @@ index 13233aa..5d700f7 100644
  	params["name"] = cleanToken.Name
  	if statusOnly != "" {
  		params["from"], params["to"] = previous.Status, cleanToken.Status
-@@ -494,6 +541,8 @@ func UpdateToken(c *gin.Context) {
+@@ -494,6 +543,9 @@ func UpdateToken(c *gin.Context) {
  				(previous.AllowIps != nil && cleanToken.AllowIps != nil && *previous.AllowIps != *cleanToken.AllowIps)},
  			{"allow_user_quota_query", previous.AllowUserQuotaQuery != cleanToken.AllowUserQuotaQuery},
  			{"group", previous.Group != cleanToken.Group},
 +			{"auto_fallback", previous.AutoFallback != cleanToken.AutoFallback},
 +			{"auto_group_strategy", previous.AutoGroupStrategy != cleanToken.AutoGroupStrategy},
++			{"auto_switch_rule", previous.AutoSwitchRule != cleanToken.AutoSwitchRule},
  			{"cross_group_retry", previous.CrossGroupRetry != cleanToken.CrossGroupRetry},
  			{"auto_groups", previous.AutoGroups != cleanToken.AutoGroups},
  		} {
 diff --git a/middleware/auth.go b/middleware/auth.go
-index 53bcf34..4e16d5b 100644
+index 53bcf34..049e44b 100644
 --- a/middleware/auth.go
 +++ b/middleware/auth.go
-@@ -711,6 +711,15 @@ func SetupContextForToken(c *gin.Context, token *model.Token, parts ...string) e
+@@ -711,6 +711,17 @@ func SetupContextForToken(c *gin.Context, token *model.Token, parts ...string) e
  			common.SetContextKey(c, constant.ContextKeyTokenAutoGroups, autoGroups)
  		}
  	}
 +	common.SetContextKey(c, constant.ContextKeyTokenAutoFallback, token.AutoFallback)
-+	// 智能分组候选链排序策略（ratio/price/cache），路由排序会用到
++	// 智能分组候选链排序策略（ratio/price/cache/score），路由排序会用到
 +	common.SetContextKey(c, constant.ContextKeyTokenAutoGroupStrategy, token.GetAutoGroupStrategy())
++	// 质量自动切换规则（滑动窗口首字/评分/缓存阈值）
++	common.SetContextKey(c, constant.ContextKeyTokenAutoSwitchRule, token.GetAutoSwitchRule())
 +	// 因连续上游故障被降级的分组，路由时会被跳过
 +	if token.DegradedGroups != "" {
 +		if degradedGroups, err := token.GetDegradedGroups(); err == nil && len(degradedGroups) > 0 {
@@ -221,10 +227,10 @@ index 53bcf34..4e16d5b 100644
  		if model.IsAdmin(token.UserId) {
  			id, err := strconv.Atoi(parts[1])
 diff --git a/model/token.go b/model/token.go
-index 3e5f6b5..7b5d9f4 100644
+index 3e5f6b5..36a6410 100644
 --- a/model/token.go
 +++ b/model/token.go
-@@ -29,6 +29,16 @@ type Token struct {
+@@ -29,6 +29,20 @@ type Token struct {
  	Group              string         `json:"group" gorm:"default:''"`
  	CrossGroupRetry    bool           `json:"cross_group_retry"` // 跨分组重试，仅auto分组有效
  	AutoGroups         string         `json:"-" gorm:"type:text"`
@@ -234,25 +240,215 @@ index 3e5f6b5..7b5d9f4 100644
 +	// ratio  按用户视角分组倍率升序（默认，最便宜优先）
 +	// price  按分组原始倍率（GroupRatio）升序
 +	// cache  按分组近 60 次请求的缓存命中率降序（命中率高的优先）
++	// score  按分组状态评分降序（可用性0.4+首字0.3+19针0.2+缓存0.1）
 +	AutoGroupStrategy string `json:"auto_group_strategy" gorm:"default:'ratio'"`
++	// AutoSwitchRule 质量自动切换规则（JSON）：滑动窗口内首字/评分/缓存不达标时
++	// 本次路由跳过该分组，改走候选链中状态最好的分组。空值 = 使用默认规则。
++	AutoSwitchRule string `json:"auto_switch_rule" gorm:"type:text"`
 +	// DegradedGroups 记录因连续上游故障被自动降级的分组（JSON 数组），
 +	// 仅在 auto 分组下生效；不会自动恢复，需用户手动重置。
 +	DegradedGroups string         `json:"-" gorm:"type:text"`
  	DeletedAt          gorm.DeletedAt `gorm:"index"`
  	// 允许用此令牌查询所属用户的额度；新建令牌默认开启，已有令牌升级后保持关闭
  	AllowUserQuotaQuery bool   `json:"allow_user_quota_query"`
-@@ -60,6 +70,56 @@ func (token *Token) SetAutoGroups(groups []string) error {
+@@ -60,6 +74,242 @@ func (token *Token) SetAutoGroups(groups []string) error {
  	return nil
  }
  
 +// GetAutoGroupStrategy 返回候选链排序策略，空值/非法值回落 ratio
 +func (token *Token) GetAutoGroupStrategy() string {
 +	switch token.AutoGroupStrategy {
-+	case "price", "cache":
++	case "price", "cache", "score":
 +		return token.AutoGroupStrategy
 +	default:
 +		return "ratio"
 +	}
++}
++
++// AutoSwitchWeights 综合评分权重（合计 100）
++type AutoSwitchWeights struct {
++	Uptime     int `json:"uptime"` // 可用率
++	FirstToken int `json:"ft"`     // 首字速度
++	Probe      int `json:"probe"`  // 探针评分
++	Cache      int `json:"cache"`  // 缓存命中率
++	Ratio      int `json:"ratio"`  // 用户倍率（本次候选内归一化）
++}
++
++// AutoSwitchRule 质量自动切换规则
++type AutoSwitchRule struct {
++	Enabled  bool    `json:"enabled"`
++	Window   string  `json:"window"`    // count = 滑动次数；time = 时间窗口
++	Count    int     `json:"count"`     // 滑动次数，默认 10
++	Minutes  int     `json:"minutes"`   // 时间窗口分钟数，默认 30
++	FtMs     int64   `json:"ft_ms"`     // 首字阈值（毫秒），默认 10000
++	MinScore float64 `json:"min_score"` // 评分下限（百分制），默认 80
++	MinCache float64 `json:"min_cache"` // 缓存命中下限（%），默认 70
++
++	// 三项阈值是否参与判定（默认全开；旧令牌无此字段时按全开处理）
++	Checks []string `json:"checks"`
++
++	// DegradeThreshold 连续上游故障达到该次数降级该分组（默认 10）
++	DegradeThreshold int `json:"degrade_threshold"`
++	// EvalEvery 每完成多少次请求才做一次质量评估（默认 1）
++	EvalEvery int `json:"eval_every"`
++	// CooldownMin 触发切换后的冷却分钟数，冷却期内不再切换（默认 5）
++	CooldownMin int `json:"cooldown_min"`
++	// ScoreWindow 选组所用评分的时间窗口：1h / 6h / 12h / 24h（默认 1h）
++	ScoreWindow string `json:"score_window"`
++	// Weights 综合评分权重
++	Weights AutoSwitchWeights `json:"weights"`
++}
++
++// DefaultAutoSwitchWeights 与分组状态页排序一致：可用率 40 / 首字 30 / 探针 20 / 缓存 10
++func DefaultAutoSwitchWeights() AutoSwitchWeights {
++	return AutoSwitchWeights{Uptime: 40, FirstToken: 30, Probe: 20, Cache: 10, Ratio: 0}
++}
++
++// DefaultAutoSwitchRule 默认规则：滑动 10 次，首字 >10s / 评分 <80 / 缓存 <70% 时切换
++func DefaultAutoSwitchRule() AutoSwitchRule {
++	return AutoSwitchRule{
++		Enabled:          true,
++		Window:           "count",
++		Count:            10,
++		Minutes:          30,
++		FtMs:             10000,
++		MinScore:         80,
++		MinCache:         70,
++		Checks:           []string{"ft", "score", "cache"},
++		DegradeThreshold: 10,
++		EvalEvery:        1,
++		CooldownMin:      5,
++		ScoreWindow:      "1h",
++		Weights:          DefaultAutoSwitchWeights(),
++	}
++}
++
++// normalizeWeights 校正权重：非法或合计为 0 时回落默认；否则按比例归一到 100
++func normalizeWeights(w AutoSwitchWeights) AutoSwitchWeights {
++	fix := func(v int) int {
++		if v < 0 {
++			return 0
++		}
++		if v > 100 {
++			return 100
++		}
++		return v
++	}
++	w = AutoSwitchWeights{
++		Uptime:     fix(w.Uptime),
++		FirstToken: fix(w.FirstToken),
++		Probe:      fix(w.Probe),
++		Cache:      fix(w.Cache),
++		Ratio:      fix(w.Ratio),
++	}
++	sum := w.Uptime + w.FirstToken + w.Probe + w.Cache + w.Ratio
++	if sum <= 0 {
++		return DefaultAutoSwitchWeights()
++	}
++	if sum == 100 {
++		return w
++	}
++	// 按比例缩放，最后一项补齐余数
++	scale := func(v int) int { return v * 100 / sum }
++	out := AutoSwitchWeights{
++		Uptime:     scale(w.Uptime),
++		FirstToken: scale(w.FirstToken),
++		Probe:      scale(w.Probe),
++		Cache:      scale(w.Cache),
++	}
++	out.Ratio = 100 - out.Uptime - out.FirstToken - out.Probe - out.Cache
++	if out.Ratio < 0 {
++		out.Ratio = 0
++	}
++	return out
++}
++
++// Normalize 校正非法字段
++func (r AutoSwitchRule) Normalize() AutoSwitchRule {
++	def := DefaultAutoSwitchRule()
++	if r.Window != "count" && r.Window != "time" {
++		r.Window = def.Window
++	}
++	if r.Count < 1 || r.Count > 100 {
++		r.Count = def.Count
++	}
++	if r.Minutes < 1 || r.Minutes > 24*60 {
++		r.Minutes = def.Minutes
++	}
++	if r.FtMs <= 0 {
++		r.FtMs = def.FtMs
++	}
++	if r.MinScore < 0 || r.MinScore > 100 {
++		r.MinScore = def.MinScore
++	}
++	if r.MinCache < 0 || r.MinCache > 100 {
++		r.MinCache = def.MinCache
++	}
++	// 判定项：空 = 全开；只保留合法值
++	if len(r.Checks) == 0 {
++		r.Checks = def.Checks
++	} else {
++		seen := map[string]bool{}
++		checks := make([]string, 0, 3)
++		for _, c := range r.Checks {
++			if (c == "ft" || c == "score" || c == "cache") && !seen[c] {
++				seen[c] = true
++				checks = append(checks, c)
++			}
++		}
++		if len(checks) == 0 {
++			checks = def.Checks
++		}
++		r.Checks = checks
++	}
++	if r.DegradeThreshold < 1 || r.DegradeThreshold > 100 {
++		r.DegradeThreshold = def.DegradeThreshold
++	}
++	if r.EvalEvery < 1 || r.EvalEvery > 100 {
++		r.EvalEvery = def.EvalEvery
++	}
++	if r.CooldownMin < 0 || r.CooldownMin > 24*60 {
++		r.CooldownMin = def.CooldownMin
++	}
++	switch r.ScoreWindow {
++	case "1h", "6h", "12h", "24h":
++	default:
++		r.ScoreWindow = def.ScoreWindow
++	}
++	r.Weights = normalizeWeights(r.Weights)
++	return r
++}
++
++// ShouldCheck 判断某项阈值是否启用
++func (r AutoSwitchRule) ShouldCheck(name string) bool {
++	for _, c := range r.Checks {
++		if c == name {
++			return true
++		}
++	}
++	return false
++}
++
++// GetAutoSwitchRule 返回该令牌的质量切换规则；未配置时返回默认规则
++func (token *Token) GetAutoSwitchRule() AutoSwitchRule {
++	if token.AutoSwitchRule == "" {
++		return DefaultAutoSwitchRule()
++	}
++	var r AutoSwitchRule
++	if err := common.UnmarshalJsonStr(token.AutoSwitchRule, &r); err != nil {
++		return DefaultAutoSwitchRule()
++	}
++	return r.Normalize()
++}
++
++// SetAutoSwitchRule 序列化写入
++func (token *Token) SetAutoSwitchRule(r AutoSwitchRule) error {
++	data, err := common.Marshal(r.Normalize())
++	if err != nil {
++		return err
++	}
++	token.AutoSwitchRule = string(data)
++	return nil
 +}
 +
 +// GetDegradedGroups 返回该令牌被自动降级的分组列表
@@ -298,20 +494,20 @@ index 3e5f6b5..7b5d9f4 100644
  func (token *Token) Clean() {
  	token.Key = ""
  }
-@@ -318,7 +378,7 @@ func (token *Token) Update() (err error) {
+@@ -318,7 +568,7 @@ func (token *Token) Update() (err error) {
  	}
  	return DB.Model(token).Select("name", "status", "expired_time", "remain_quota", "unlimited_quota",
  		"model_limits_enabled", "model_limits", "allow_ips", "group", "cross_group_retry", "auto_groups",
 -		"allow_user_quota_query").Updates(token).Error
-+		"allow_user_quota_query", "auto_fallback", "auto_group_strategy").Updates(token).Error
++		"allow_user_quota_query", "auto_fallback", "auto_group_strategy", "auto_switch_rule").Updates(token).Error
  }
  
  func (token *Token) SelectUpdate() (err error) {
 diff --git a/router/api-router.go b/router/api-router.go
-index 46195c2..a388765 100644
+index 46195c2..97ae379 100644
 --- a/router/api-router.go
 +++ b/router/api-router.go
-@@ -39,8 +39,29 @@ func SetApiRouter(router *gin.Engine) {
+@@ -39,8 +39,31 @@ func SetApiRouter(router *gin.Engine) {
  		perfMetricsRoute := apiRouter.Group("/perf-metrics")
  		perfMetricsRoute.Use(middleware.DisableCache(), middleware.HeaderNavModulePublicOrUserAuth("pricing"))
  		{
@@ -328,6 +524,8 @@ index 46195c2..a388765 100644
 +		{
 +			gatewayRouter.GET("/status", controller.GatewayPortalProxy)
 +			gatewayRouter.GET("/groups", controller.GatewayPortalProxy)
++			gatewayRouter.GET("/plaza", controller.GatewayPortalProxy)
++			gatewayRouter.GET("/group-scores", controller.GatewayPortalProxy)
 +			gatewayRouter.GET("/probe-history", controller.GatewayPortalProxy)
 +			// 探测模型选择与页面同级权限：所有登录用户可设置（组级 UserAuth）
 +			gatewayRouter.POST("/group-model", controller.GatewayPortalProxy)
@@ -343,7 +541,7 @@ index 46195c2..a388765 100644
  		}
  		apiRouter.GET("/rankings", middleware.HeaderNavModuleAuth("rankings"), controller.GetRankings)
  		apiRouter.GET("/verification", middleware.EmailVerificationRateLimit(), middleware.TurnstileCheck(), controller.SendEmailVerification)
-@@ -296,6 +317,7 @@ func SetApiRouter(router *gin.Engine) {
+@@ -296,6 +319,7 @@ func SetApiRouter(router *gin.Engine) {
  			tokenRoute.GET("/", controller.GetAllTokens)
  			tokenRoute.GET("/search", middleware.SearchRateLimit(), controller.SearchTokens)
  			tokenRoute.GET("/auto-groups", controller.GetTokenAutoGroups)
@@ -374,18 +572,19 @@ index a28b255..5ed4cc7 100644
  							selectGroup = g
  							common.SetContextKey(c, constant.ContextKeyAutoGroup, g)
 diff --git a/service/group.go b/service/group.go
-index 2a1a649..4f68075 100644
+index 2a1a649..93c8e2f 100644
 --- a/service/group.go
 +++ b/service/group.go
-@@ -1,6 +1,7 @@
+@@ -1,6 +1,8 @@
  package service
  
  import (
 +	"sort"
++	"strconv"
  	"strings"
  
  	"github.com/QuantumNous/new-api/common"
-@@ -53,11 +54,16 @@ func IsUserSelectableGroup(userGroup, groupName string) bool {
+@@ -53,11 +55,16 @@ func IsUserSelectableGroup(userGroup, groupName string) bool {
  	return GroupInUserUsableGroups(userGroup, groupName) && ratio_setting.ContainsGroupRatio(groupName)
  }
  
@@ -406,7 +605,7 @@ index 2a1a649..4f68075 100644
  		if !IsUserSelectableGroup(userGroup, group) {
  			continue
  		}
-@@ -65,9 +71,131 @@ func GetUserAutoGroup(userGroup string) []string {
+@@ -65,9 +72,202 @@ func GetUserAutoGroup(userGroup string) []string {
  			continue
  		}
  		seen[group] = struct{}{}
@@ -435,16 +634,18 @@ index 2a1a649..4f68075 100644
 +	AutoGroupStrategyRatio = "ratio" // 用户视角分组倍率升序（默认）
 +	AutoGroupStrategyPrice = "price" // 分组原始倍率（GroupRatio）升序
 +	AutoGroupStrategyCache = "cache" // 分组缓存命中率降序
++	AutoGroupStrategyScore = "score" // 分组状态评分降序（可用性0.4+首字0.3+19针0.2+缓存0.1）
 +)
 +
 +// NormalizeAutoGroupStrategy 校验策略值，非法回落 ratio
 +func NormalizeAutoGroupStrategy(strategy string) string {
 +	switch strategy {
-+	case AutoGroupStrategyPrice, AutoGroupStrategyCache:
++	case AutoGroupStrategyPrice, AutoGroupStrategyCache, AutoGroupStrategyScore:
 +		return strategy
 +	default:
 +		return AutoGroupStrategyRatio
-+	}
+ 	}
+-	return autoGroups
 +}
 +
 +// sortGroupsByRawRatio 按分组原始倍率（GroupRatio，不乘用户分组映射）升序。
@@ -481,17 +682,86 @@ index 2a1a649..4f68075 100644
 +	})
 +}
 +
++// sortGroupsByPortalScore 按门户状态评分降序（"状态最好"优先）。
++// 无评分数据的分组排在有数据之后（保持相对顺序稳定）。
++func sortGroupsByPortalScore(groups []string) {
++	scores := GetGroupScores()
++	scoreOf := func(g string) float64 {
++		if scores == nil {
++			return -1
++		}
++		if s, ok := scores[g]; ok {
++			return s.Score
++		}
++		return -1
++	}
++	sort.SliceStable(groups, func(i, j int) bool {
++		si, sj := scoreOf(groups[i]), scoreOf(groups[j])
++		if si != sj {
++			return si > sj
++		}
++		return groups[i] < groups[j]
++	})
++}
++
 +// SortGroupsForStrategy 按指定策略排序候选分组链。
-+func SortGroupsForStrategy(userGroup string, groups []string, strategy string) {
++// score 策略会使用令牌自定义的权重与统计窗口（rule 为 nil 时用门户默认评分）。
++func SortGroupsForStrategy(userGroup string, groups []string, strategy string, rule *model.AutoSwitchRule) {
 +	switch NormalizeAutoGroupStrategy(strategy) {
 +	case AutoGroupStrategyPrice:
 +		sortGroupsByRawRatio(groups)
 +	case AutoGroupStrategyCache:
 +		sortGroupsByCacheRate(groups)
++	case AutoGroupStrategyScore:
++		if rule != nil {
++			sortGroupsByWeightedScore(groups, *rule)
++		} else {
++			sortGroupsByPortalScore(groups)
++		}
 +	default:
 +		SortGroupsByRatio(userGroup, groups)
- 	}
--	return autoGroups
++	}
++}
++
++// FilterQualityGroups 质量自动切换：按令牌滑动窗口（首字/缓存均值）与门户评分
++// 过滤不达标的分组。数据按「令牌+分组」隔离，只影响当前密钥的路由。
++// 若全部候选都不达标，返回原候选链（避免无路可走）。
++func FilterQualityGroups(c *gin.Context, groups []string) []string {
++	value, ok := common.GetContextKey(c, constant.ContextKeyTokenAutoSwitchRule)
++	if !ok {
++		return groups
++	}
++	rule, ok := value.(model.AutoSwitchRule)
++	if !ok || !rule.Enabled {
++		return groups
++	}
++	tokenId := common.GetContextKeyInt(c, constant.ContextKeyTokenId)
++	if tokenId <= 0 {
++		return groups
++	}
++	// 切换冷却：刚切过组时给新分组一段观察期，期内不再评估
++	if rule.CooldownMin > 0 && qualityInCooldown(tokenId, rule.CooldownMin) {
++		return groups
++	}
++	// 评估频次：每 N 次请求才评估一次，降低高频请求下的开销
++	if rule.EvalEvery > 1 && !qualityShouldEval(tokenId, rule.EvalEvery) {
++		return groups
++	}
++	kept := make([]string, 0, len(groups))
++	for _, g := range groups {
++		if pass, reason := GroupQualityPass(tokenId, g, rule); pass {
++			kept = append(kept, g)
++		} else {
++			common.SysLog("quality switch: token " + strconv.Itoa(tokenId) + " skip group " + g + " (" + reason + ")")
++		}
++	}
++	if len(kept) == 0 {
++		return groups
++	}
++	if len(kept) < len(groups) {
++		markQualitySwitched(tokenId)
++	}
++	return kept
 +}
 +
 +// FilterDegradedAutoGroups 从候选分组中剔除已被自动降级的分组。
@@ -540,7 +810,7 @@ index 2a1a649..4f68075 100644
  }
  
  // FilterUserTokenAutoGroups applies current permissions before the current
-@@ -97,14 +225,31 @@ func FilterUserTokenAutoGroups(userGroup string, groups []string) []string {
+@@ -97,14 +297,38 @@ func FilterUserTokenAutoGroups(userGroup string, groups []string) []string {
  // global Auto list; a present (even empty) value is an explicit token snapshot.
  func GetRequestAutoGroups(c *gin.Context, userGroup string) []string {
  	value, ok := common.GetContextKey(c, constant.ContextKeyTokenAutoGroups)
@@ -550,10 +820,17 @@ index 2a1a649..4f68075 100644
 +			strategy = NormalizeAutoGroupStrategy(s)
 +		}
 +	}
++	// score 策略用令牌自定义权重与统计窗口算分
++	var rulePtr *model.AutoSwitchRule
++	if v, okR := common.GetContextKey(c, constant.ContextKeyTokenAutoSwitchRule); okR {
++		if r, okR2 := v.(model.AutoSwitchRule); okR2 {
++			rulePtr = &r
++		}
++	}
  	if !ok {
 -		return GetUserAutoGroup(userGroup)
 +		groups := GetUserAutoGroup(userGroup)
-+		SortGroupsForStrategy(userGroup, groups, strategy)
++		SortGroupsForStrategy(userGroup, groups, strategy, rulePtr)
 +		return groups
  	}
  	groups, ok := value.([]string)
@@ -563,14 +840,14 @@ index 2a1a649..4f68075 100644
 -	return FilterUserTokenAutoGroups(userGroup, groups)
 +	filtered := FilterUserTokenAutoGroups(userGroup, groups)
 +	// 候选链按令牌选择的策略排序（默认倍率从低到高，最便宜的分组优先承接流量）
-+	SortGroupsForStrategy(userGroup, filtered, strategy)
++	SortGroupsForStrategy(userGroup, filtered, strategy, rulePtr)
 +	return filtered
 +}
 +
 +// GetRequestAutoGroupsForRouting 与 GetRequestAutoGroups 相同，但额外剔除
-+// 已被自动降级的分组。仅在真正选渠道时使用，避免影响模型列表等展示。
++// 已被自动降级或质量不达标的分组。仅在真正选渠道时使用，避免影响模型列表等展示。
 +func GetRequestAutoGroupsForRouting(c *gin.Context, userGroup string) []string {
-+	return FilterDegradedAutoGroups(c, GetRequestAutoGroups(c, userGroup))
++	return FilterDegradedAutoGroups(c, FilterQualityGroups(c, GetRequestAutoGroups(c, userGroup)))
  }
  
  // GetGroupsEnabledModels 按 groups 顺序获取各分组启用的模型并去重
@@ -672,10 +949,10 @@ index 0000000..4b35f38
 +}
 diff --git a/service/group_health.go b/service/group_health.go
 new file mode 100644
-index 0000000..a7b5c6d
+index 0000000..78e243f
 --- /dev/null
 +++ b/service/group_health.go
-@@ -0,0 +1,182 @@
+@@ -0,0 +1,190 @@
 +package service
 +
 +import (
@@ -772,6 +1049,14 @@ index 0000000..a7b5c6d
 +	key := groupFailKey{TokenId: tokenId, Group: group}
 +	now := time.Now()
 +
++	// 降级阈值可由令牌配置（智能分组自动切换里的「连续上游故障降级次数」）
++	threshold := GroupDegradeThreshold
++	if v, okRule := common.GetContextKey(c, constant.ContextKeyTokenAutoSwitchRule); okRule {
++		if r, okCast := v.(model.AutoSwitchRule); okCast && r.DegradeThreshold > 0 {
++			threshold = r.DegradeThreshold
++		}
++	}
++
 +	groupFailMu.Lock()
 +	counter, ok := groupFailStats[key]
 +	if !ok || now.Sub(counter.lastSeen) > groupFailTTL {
@@ -781,12 +1066,12 @@ index 0000000..a7b5c6d
 +	counter.count++
 +	counter.lastSeen = now
 +	count := counter.count
-+	if count >= GroupDegradeThreshold {
++	if count >= threshold {
 +		delete(groupFailStats, key)
 +	}
 +	groupFailMu.Unlock()
 +
-+	if count < GroupDegradeThreshold {
++	if count < threshold {
 +		return
 +	}
 +
@@ -858,6 +1143,475 @@ index 0000000..a7b5c6d
 +	}
 +	return degraded, nil
 +}
+diff --git a/service/group_quality.go b/service/group_quality.go
+new file mode 100644
+index 0000000..19988d9
+--- /dev/null
++++ b/service/group_quality.go
+@@ -0,0 +1,166 @@
++package service
++
++import (
++	"strconv"
++	"sync"
++	"time"
++
++	"github.com/QuantumNous/new-api/model"
++)
++
++// 分组质量窗口：基于真实消费日志（logs.other.frt / cache_tokens）按
++// 「令牌 + 分组」统计滑动窗口均值，用于智能分组的质量自动切换。
++// 窗口数据只属于该令牌，其它密钥不受影响。
++
++type qualityStats struct {
++	at      time.Time
++	samples int
++	ftAvg   float64 // 平均首字（ms）
++	cache   float64 // 缓存命中率（%）
++}
++
++var (
++	qualityMu    sync.RWMutex
++	qualityCache = map[string]*qualityStats{} // key: tokenId|group
++	qualityTTL   = 30 * time.Second
++)
++
++func qualityKey(tokenId int, group string) string {
++	return strconv.Itoa(tokenId) + "|" + group
++}
++
++// queryQuality 从 logs 表算窗口统计：
++// window=count 取最近 count 条；window=time 取最近 minutes 分钟。
++func queryQuality(tokenId int, group string, rule model.AutoSwitchRule) *qualityStats {
++	if model.DB == nil {
++		return nil
++	}
++	// public 字段平铺在 other JSON 顶层
++	sql := `SELECT COUNT(*),
++	               COALESCE(AVG(CAST(json_extract(other, '$.frt') AS REAL)), 0),
++	               COALESCE(SUM(CAST(COALESCE(json_extract(other, '$.cache_tokens'), 0) AS INTEGER)) * 1.0
++	                        / NULLIF(SUM(prompt_tokens), 0), 0)
++	        FROM logs
++	        WHERE type = 2 AND token_id = ? AND "group" = ?`
++	args := []any{tokenId, group}
++	if rule.Window == "time" {
++		cutoff := time.Now().Add(-time.Duration(rule.Minutes) * time.Minute).Unix()
++		sql += ` AND created_at >= ?`
++		args = append(args, cutoff)
++	} else {
++		sql += ` AND id IN (SELECT id FROM logs WHERE type = 2 AND token_id = ? AND "group" = ? ORDER BY id DESC LIMIT ?)`
++		args = append(args, tokenId, group, rule.Count)
++	}
++	var samples int
++	var ftAvg float64
++	var cacheRate float64
++	if err := model.DB.Raw(sql, args...).Row().Scan(&samples, &ftAvg, &cacheRate); err != nil {
++		return nil
++	}
++	return &qualityStats{at: time.Now(), samples: samples, ftAvg: ftAvg, cache: cacheRate * 100}
++}
++
++// TokenGroupQuality 返回（带 30s 缓存的）窗口统计；无样本返回 nil
++func TokenGroupQuality(tokenId int, group string, rule model.AutoSwitchRule) *qualityStats {
++	key := qualityKey(tokenId, group)
++	qualityMu.RLock()
++	if st, ok := qualityCache[key]; ok && time.Since(st.at) < qualityTTL {
++		qualityMu.RUnlock()
++		return st
++	}
++	qualityMu.RUnlock()
++
++	st := queryQuality(tokenId, group, rule)
++	qualityMu.Lock()
++	if st != nil {
++		qualityCache[key] = st
++	}
++	qualityMu.Unlock()
++	return st
++}
++
++// GroupQualityPass 判断某分组在该令牌下是否通过质量门槛。
++// 样本不足（<3）视为通过，避免冷启动误杀。
++// 三项判定可按令牌开关（checks）；评分用令牌自定义权重算分。
++func GroupQualityPass(tokenId int, group string, rule model.AutoSwitchRule) (bool, string) {
++	if !rule.Enabled {
++		return true, ""
++	}
++	st := TokenGroupQuality(tokenId, group, rule)
++	if st != nil && st.samples >= 3 {
++		if rule.ShouldCheck("ft") && rule.FtMs > 0 && st.ftAvg > float64(rule.FtMs) {
++			return false, "首字均值超阈值"
++		}
++		if rule.ShouldCheck("cache") && rule.MinCache > 0 && st.cache < rule.MinCache {
++			return false, "缓存命中低于阈值"
++		}
++	}
++	// 评分门槛：按令牌权重算分（无数据时跳过）
++	if rule.ShouldCheck("score") && rule.MinScore > 0 {
++		if score, ok := GroupWeightedScore(group, rule); ok && score < rule.MinScore {
++			return false, "分组评分低于阈值"
++		}
++	}
++	return true, ""
++}
++
++// ClearQualityCache 清空质量缓存（无需按令牌精确清理，30s TTL 足够）
++func ClearQualityCache() {
++	qualityMu.Lock()
++	defer qualityMu.Unlock()
++	qualityCache = map[string]*qualityStats{}
++}
++
++// ===== 切换冷却与评估频次（按令牌） =====
++
++type qualitySwitchState struct {
++	lastSwitch time.Time
++	requests   int64
++}
++
++var (
++	qualitySwitchMu    sync.Mutex
++	qualitySwitchStates = map[int]*qualitySwitchState{} // key: tokenId
++)
++
++// qualityInCooldown 是否处于切换冷却期
++func qualityInCooldown(tokenId int, minutes int) bool {
++	if minutes <= 0 {
++		return false
++	}
++	qualitySwitchMu.Lock()
++	defer qualitySwitchMu.Unlock()
++	st, ok := qualitySwitchStates[tokenId]
++	if !ok || st.lastSwitch.IsZero() {
++		return false
++	}
++	return time.Since(st.lastSwitch) < time.Duration(minutes)*time.Minute
++}
++
++// markQualitySwitched 记录一次切换，开始冷却计时
++func markQualitySwitched(tokenId int) {
++	qualitySwitchMu.Lock()
++	defer qualitySwitchMu.Unlock()
++	st, ok := qualitySwitchStates[tokenId]
++	if !ok {
++		st = &qualitySwitchState{}
++		qualitySwitchStates[tokenId] = st
++	}
++	st.lastSwitch = time.Now()
++}
++
++// qualityShouldEval 每 N 次请求才评估一次
++func qualityShouldEval(tokenId int, every int) bool {
++	if every <= 1 {
++		return true
++	}
++	qualitySwitchMu.Lock()
++	defer qualitySwitchMu.Unlock()
++	st, ok := qualitySwitchStates[tokenId]
++	if !ok {
++		st = &qualitySwitchState{}
++		qualitySwitchStates[tokenId] = st
++	}
++	st.requests++
++	return st.requests%int64(every) == 0
++}
+diff --git a/service/group_score.go b/service/group_score.go
+new file mode 100644
+index 0000000..54c6a65
+--- /dev/null
++++ b/service/group_score.go
+@@ -0,0 +1,143 @@
++package service
++
++import (
++	"math"
++	"sort"
++
++	"github.com/QuantumNous/new-api/model"
++)
++
++// 分组综合评分：把门户采集到的原始指标按令牌自定义权重折算成百分制。
++// 权重缺失的维度不计入分母（按剩余权重归一），与门户侧口径一致。
++
++// FtScore 首字延迟换算百分制：
++// ≤5s = 100；5-10s 线性降到 60（10s 为明显降分分界）；10-20s 线性降到 20；≥20s = 0
++func FtScore(ms float64) float64 {
++	if ms <= 0 {
++		return 100
++	}
++	sec := ms / 1000
++	switch {
++	case sec <= 5:
++		return 100
++	case sec <= 10:
++		return 100 - (sec-5)/5*40
++	case sec <= 20:
++		return 60 - (sec-10)/10*40
++	default:
++		return 0
++	}
++}
++
++func clampPct(v float64) float64 {
++	if math.IsNaN(v) || v < 0 {
++		return 0
++	}
++	if v > 100 {
++		return 100
++	}
++	return v
++}
++
++// WeightedGroupScore 按权重算综合分。ratioNorm 为候选内归一化后的倍率分（0-100）。
++// 返回 (分数, 是否有足够数据)。
++func WeightedGroupScore(s GroupScore, w model.AutoSwitchWeights, ratioNorm float64) (float64, bool) {
++	var sum, weight float64
++	if w.Uptime > 0 && s.Uptime != nil {
++		sum += float64(w.Uptime) * clampPct(*s.Uptime)
++		weight += float64(w.Uptime)
++	}
++	if w.FirstToken > 0 && s.FirstTokenMs != nil {
++		sum += float64(w.FirstToken) * FtScore(*s.FirstTokenMs)
++		weight += float64(w.FirstToken)
++	}
++	if w.Probe > 0 && s.ProbeScore != nil {
++		sum += float64(w.Probe) * clampPct(*s.ProbeScore)
++		weight += float64(w.Probe)
++	}
++	if w.Cache > 0 && s.CacheRate != nil {
++		sum += float64(w.Cache) * clampPct(*s.CacheRate)
++		weight += float64(w.Cache)
++	}
++	if w.Ratio > 0 {
++		sum += float64(w.Ratio) * clampPct(ratioNorm)
++		weight += float64(w.Ratio)
++	}
++	if weight <= 0 {
++		return 0, false
++	}
++	return sum / weight, true
++}
++
++// sortGroupsByWeightedScore 按令牌权重算分后降序排序（无数据的分组排在后面）。
++func sortGroupsByWeightedScore(groups []string, rule model.AutoSwitchRule) {
++	scores := GetGroupScoresWindow(rule.ScoreWindow)
++	if len(scores) == 0 {
++		return
++	}
++	// 倍率在本次候选内归一化：最低倍率 = 100 分，最高 = 0 分
++	minR, maxR := math.Inf(1), math.Inf(-1)
++	for _, g := range groups {
++		if s, ok := scores[g]; ok && s.Ratio != nil {
++			r := *s.Ratio
++			if r > 0 {
++				if r < minR {
++					minR = r
++				}
++				if r > maxR {
++					maxR = r
++				}
++			}
++		}
++	}
++	ratioNorm := func(g string) float64 {
++		s, ok := scores[g]
++		if !ok || s.Ratio == nil || *s.Ratio <= 0 {
++			return 0
++		}
++		if math.IsInf(minR, 1) {
++			return 100
++		}
++		if maxR <= minR {
++			return 100
++		}
++		return (maxR - *s.Ratio) / (maxR - minR) * 100
++	}
++
++	val := make(map[string]float64, len(groups))
++	has := make(map[string]bool, len(groups))
++	for _, g := range groups {
++		s, ok := scores[g]
++		if !ok {
++			continue
++		}
++		if v, ok2 := WeightedGroupScore(s, rule.Weights, ratioNorm(g)); ok2 {
++			val[g] = v
++			has[g] = true
++		}
++	}
++	sort.SliceStable(groups, func(i, j int) bool {
++		hi, hj := has[groups[i]], has[groups[j]]
++		if hi != hj {
++			return hi // 有数据的分组优先
++		}
++		if hi && val[groups[i]] != val[groups[j]] {
++			return val[groups[i]] > val[groups[j]]
++		}
++		return groups[i] < groups[j]
++	})
++}
++
++// GroupWeightedScore 供质量过滤判定使用：返回该分组按权重算出的综合分。
++func GroupWeightedScore(group string, rule model.AutoSwitchRule) (float64, bool) {
++	scores := GetGroupScoresWindow(rule.ScoreWindow)
++	if len(scores) == 0 {
++		return 0, false
++	}
++	s, ok := scores[group]
++	if !ok {
++		return 0, false
++	}
++	// 单组判定时倍率无法归一化，按中性 50 分处理；权重为 0 时不影响结果
++	return WeightedGroupScore(s, rule.Weights, 50)
++}
+diff --git a/service/portal_scores.go b/service/portal_scores.go
+new file mode 100644
+index 0000000..223bf28
+--- /dev/null
++++ b/service/portal_scores.go
+@@ -0,0 +1,118 @@
++package service
++
++import (
++	"encoding/json"
++	"net/http"
++	"os"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/QuantumNous/new-api/common"
++)
++
++// GroupScore 门户计算的分组状态评分（百分制）。
++// 原始指标用指针接收，nil 表示该维度暂无数据（不计入权重分母）。
++type GroupScore struct {
++	Name         string   `json:"name"`
++	Vendor       string   `json:"vendor"`
++	Score        float64  `json:"score"`
++	Uptime       *float64 `json:"uptime"`
++	FirstTokenMs *float64 `json:"firstTokenMs"`
++	CacheRate    *float64 `json:"cacheRate"`
++	ProbeScore   *float64 `json:"probeScore"`
++	Ratio        *float64 `json:"ratio"`
++}
++
++type portalScoreSnapshot struct {
++	at     time.Time
++	scores map[string]GroupScore
++}
++
++var (
++	portalScoreMu    sync.RWMutex
++	portalScoreData  = map[string]*portalScoreSnapshot{} // key: window
++	portalScoreTTL   = 60 * time.Second
++	portalScoreMutex sync.Mutex
++)
++
++func portalBaseURL() string {
++	if v := strings.TrimSpace(os.Getenv("PORTAL_BASE_URL")); v != "" {
++		return strings.TrimRight(v, "/")
++	}
++	return "http://127.0.0.1:3001"
++}
++
++// GetGroupScores 返回分组评分快照（默认 24h 窗口，60s 缓存）。
++func GetGroupScores() map[string]GroupScore {
++	return GetGroupScoresWindow("24h")
++}
++
++// GetGroupScoresWindow 按指定时间窗口返回分组评分快照（60s 缓存，按窗口分别缓存）。
++// 失败返回 nil，调用方应退化为其它排序。
++func GetGroupScoresWindow(window string) map[string]GroupScore {
++	switch window {
++	case "1h", "6h", "12h", "24h":
++	default:
++		window = "24h"
++	}
++	portalScoreMu.RLock()
++	if snap := portalScoreData[window]; snap != nil && time.Since(snap.at) < portalScoreTTL {
++		defer portalScoreMu.RUnlock()
++		return snap.scores
++	}
++	portalScoreMu.RUnlock()
++
++	// 同一窗口并发只抓一次
++	portalScoreMutex.Lock()
++	defer portalScoreMutex.Unlock()
++	portalScoreMu.RLock()
++	if snap := portalScoreData[window]; snap != nil && time.Since(snap.at) < portalScoreTTL {
++		portalScoreMu.RUnlock()
++		return snap.scores
++	}
++	portalScoreMu.RUnlock()
++
++	scores := fetchGroupScores(window)
++	if scores == nil {
++		return nil
++	}
++	portalScoreMu.Lock()
++	portalScoreData[window] = &portalScoreSnapshot{at: time.Now(), scores: scores}
++	portalScoreMu.Unlock()
++	return scores
++}
++
++func fetchGroupScores(window string) map[string]GroupScore {
++	client := &http.Client{Timeout: 3 * time.Second}
++	resp, err := client.Get(portalBaseURL() + "/api/group-scores?window=" + window)
++	if err != nil {
++		common.SysLog("portal group-scores unavailable: " + err.Error())
++		return nil
++	}
++	defer resp.Body.Close()
++	if resp.StatusCode != http.StatusOK {
++		return nil
++	}
++	var payload struct {
++		Groups []GroupScore `json:"groups"`
++	}
++	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
++		return nil
++	}
++	out := make(map[string]GroupScore, len(payload.Groups))
++	for _, g := range payload.Groups {
++		if g.Name == "" {
++			continue
++		}
++		out[g.Name] = g
++	}
++	return out
++}
++
++// InvalidateGroupScores 清空评分缓存（测试/手动刷新用）
++func InvalidateGroupScores() {
++	portalScoreMu.Lock()
++	defer portalScoreMu.Unlock()
++	portalScoreData = map[string]*portalScoreSnapshot{}
++}
+diff --git a/service/relay_error.go b/service/relay_error.go
+index 37dfebc..35b908c 100644
+--- a/service/relay_error.go
++++ b/service/relay_error.go
+@@ -87,6 +87,12 @@ func RecordRelayErrorLog(c *gin.Context, channelId int, err *types.NewAPIError,
+ 	modelName := c.GetString("original_model")
+ 	tokenId := c.GetInt("token_id")
+ 	userGroup := c.GetString("group")
++	// 失败日志必须记「实际路由分组」，否则会全部落到用户组（通常是 default），
++	// 与成功日志（relayInfo.UsingGroup）口径不一致，无法按分组统计可用率。
++	routingGroup := CurrentRoutingGroup(c)
++	if routingGroup == "" {
++		routingGroup = userGroup
++	}
+ 	other := model.NewLogOther()
+ 	if c.Request != nil && c.Request.URL != nil {
+ 		other.SetPublic("request_path", c.Request.URL.Path)
+@@ -103,5 +109,5 @@ func RecordRelayErrorLog(c *gin.Context, channelId int, err *types.NewAPIError,
+ 		startTime = time.Now()
+ 	}
+ 	useTimeSeconds := int(time.Since(startTime).Seconds())
+-	model.RecordErrorLog(c, userId, channelId, modelName, tokenName, err.MaskSensitiveErrorWithStatusCode(common.UpstreamAddresses(c)...), tokenId, useTimeSeconds, common.GetContextKeyBool(c, constant.ContextKeyIsStream), userGroup, other)
++	model.RecordErrorLog(c, userId, channelId, modelName, tokenName, err.MaskSensitiveErrorWithStatusCode(common.UpstreamAddresses(c)...), tokenId, useTimeSeconds, common.GetContextKeyBool(c, constant.ContextKeyIsStream), routingGroup, other)
+ }
 diff --git a/web/package.json b/web/package.json
 index 15e7961..3343226 100644
 --- a/web/package.json
@@ -1015,7 +1769,7 @@ index 0000000..dd6f72c
 +}
 diff --git a/web/src/features/gateway-status/index.tsx b/web/src/features/gateway-status/index.tsx
 new file mode 100644
-index 0000000..901d6a7
+index 0000000..e788f57
 --- /dev/null
 +++ b/web/src/features/gateway-status/index.tsx
 @@ -0,0 +1,890 @@
@@ -1448,14 +2202,14 @@ index 0000000..901d6a7
 +}
 +
 +// 管理员：定时 19 针探测设置（含全局探测模型）
-+function ProbeSchedulerDialog({
++export function ProbeSchedulerDialog({
 +  open,
 +  groups,
 +  onOpenChange,
 +  onSaved,
 +}: {
 +  open: boolean
-+  groups: GroupItem[]
++  groups: Array<{ name: string; models?: string[] }>
 +  onOpenChange: (v: boolean) => void
 +  onSaved: () => void
 +}) {
@@ -1557,7 +2311,7 @@ index 0000000..901d6a7
 +              className='border-input bg-background h-8 rounded-md border px-1.5 text-xs'
 +            >
 +              <option value=''>从分组模型选择…</option>
-+              {[...new Set(groups.flatMap((g) => g.models))].slice(0, 100).map((m) => (
++              {[...new Set(groups.flatMap((g) => g.models || []))].slice(0, 100).map((m) => (
 +                <option key={m} value={m}>
 +                  {m}
 +                </option>
@@ -1909,6 +2663,923 @@ index 0000000..901d6a7
 +    </SectionPageLayout>
 +  )
 +}
+diff --git a/web/src/features/group-plaza/api.ts b/web/src/features/group-plaza/api.ts
+new file mode 100644
+index 0000000..1ad06a3
+--- /dev/null
++++ b/web/src/features/group-plaza/api.ts
+@@ -0,0 +1,109 @@
++import { api } from '@/lib/http-client'
++
++export type WindowKey = '1h' | '6h' | '12h' | '24h'
++
++export type PlazaPrice = {
++  model: string
++  inputPerM: number
++  outputPerM: number
++  isDefault: boolean
++}
++
++export type PlazaEvent = { t: number; okN: number; total: number; ms: number | null }
++
++export type PlazaGroup = {
++  name: string
++  vendor: string
++  ratio: number | null
++  state: string
++  uptime: number | null
++  /** request = 真实请求可用率；probe = 无请求流量时的探测连通率 */
++  uptimeSource?: 'request' | 'probe' | null
++  probeUptime?: number | null
++  requestUptime?: number | null
++  requestSamples?: number
++  requestFail?: number
++  avgMs: number | null
++  firstTokenMs: number | null
++  cacheRate: number | null
++  cacheSamples: number
++  modelCount: number
++  models: string[]
++  pricing: PlazaPrice[]
++  priceRep: PlazaPrice | null
++  channelTotal: number
++  channelEnabled: number
++  checks: number
++  recent: PlazaEvent[]
++  lastCheckAt: number | null
++  probeModel: string | null
++  // 综合评分（可用性0.4 + 首字0.3 + 19针0.2 + 缓存0.1）
++  score?: number | null
++  scoreParts?: {
++    uptime: number | null
++    firstToken: number | null
++    probe: number | null
++    cache: number | null
++  }
++  probeScore?: number | null
++}
++
++export type PlazaRound = {
++  group: string
++  t: number
++  mode: string
++  baseUrl: string
++  model: string
++  error?: string
++  summary: {
++    score: number
++    grade: string
++    passed: number
++    warned: number
++    failed: number
++    total: number
++  } | null
++  items: Array<{
++    index: number
++    title: string
++    status: string
++    factor: number
++    latency: number
++    evidence: string
++  }>
++}
++
++export type PlazaData = {
++  ok: boolean
++  updatedAt: number
++  intervalSec: number
++  groups: PlazaGroup[]
++  // 定时 19 针探测摘要（每分组最近一轮）
++  probeReports?: Record<string, PlazaRound>
++  probeModel?: string | null
++  schedulerEnabled?: boolean
++  schedulerIntervalMin?: number
++  stats: {
++    vendors: number
++    groups: number
++    models: number
++    uptime: number | null
++    uptimeSource?: 'request' | 'probe' | null
++    requestSamples?: number
++    probeUptime?: number | null
++    healthy: number
++    warn: number
++    down: number
++    none: number
++    probes: number
++    probedGroups: number
++    cacheRate: number | null
++    cacheOutOfWindow?: boolean
++    firstTokenMs: number | null
++  }
++}
++
++export async function getPlaza(windowKey: WindowKey): Promise<PlazaData> {
++  const res = await api.get(`/api/gateway/plaza?window=${windowKey}`)
++  return res.data as PlazaData
++}
+diff --git a/web/src/features/group-plaza/index.tsx b/web/src/features/group-plaza/index.tsx
+new file mode 100644
+index 0000000..95e85af
+--- /dev/null
++++ b/web/src/features/group-plaza/index.tsx
+@@ -0,0 +1,796 @@
++import { useCallback, useEffect, useMemo, useState } from 'react'
++import { useNavigate } from '@tanstack/react-router'
++import { ChevronDown, FlaskConical, RefreshCw, Search, Settings2, Sparkles } from 'lucide-react'
++
++import { SectionPageLayout } from '@/components/layout'
++import { Badge } from '@/components/ui/badge'
++import { Button } from '@/components/ui/button'
++import { Card, CardContent } from '@/components/ui/card'
++import { Input } from '@/components/ui/input'
++import {
++  Select,
++  SelectContent,
++  SelectItem,
++  SelectTrigger,
++} from '@/components/ui/select'
++import { cn } from '@/lib/utils'
++import { ROLE } from '@/lib/roles'
++import { useAuthStore } from '@/stores/auth-store'
++// 复用「分组状态」里的定时探测设置弹窗与探测模型保存接口
++import { ProbeSchedulerDialog } from '@/features/gateway-status'
++import { saveGroupModel } from '@/features/gateway-status/api'
++
++import { getPlaza } from './api'
++import type { PlazaData, PlazaEvent, PlazaGroup, PlazaRound, WindowKey } from './api'
++
++const WINDOWS: WindowKey[] = ['1h', '6h', '12h', '24h']
++
++const SORT_LABELS: Record<string, string> = {
++  score: '评分最高',
++  comprehensive: '综合推荐',
++  ratio: '倍率最低',
++  uptime: '可用率最高',
++  ft: '首字最快',
++  cache: '缓存命中最高',
++  models: '模型最多',
++}
++// 评分配色：≥85 优秀 / ≥70 良好 / ≥50 一般 / <50 较差
++const scoreColor = (v: number | null | undefined) =>
++  v === null || v === undefined
++    ? 'text-muted-foreground'
++    : v >= 85
++      ? 'text-emerald-600 dark:text-emerald-400'
++      : v >= 70
++        ? 'text-sky-600 dark:text-sky-400'
++        : v >= 50
++          ? 'text-amber-600 dark:text-amber-400'
++          : 'text-destructive'
++
++const VENDOR_META: Record<string, { letter: string; cls: string }> = {
++  OpenAI: { letter: 'AI', cls: 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400' },
++  Anthropic: { letter: 'A', cls: 'bg-orange-500/15 text-orange-500' },
++  xAI: { letter: '𝕏', cls: 'bg-slate-500/15 text-slate-500' },
++  Google: { letter: 'G', cls: 'bg-sky-500/15 text-sky-500' },
++  DeepSeek: { letter: 'DS', cls: 'bg-indigo-500/15 text-indigo-500' },
++  Zhipu: { letter: '智', cls: 'bg-blue-500/15 text-blue-500' },
++  Moonshot: { letter: 'K', cls: 'bg-violet-500/15 text-violet-500' },
++  Qwen: { letter: 'Q', cls: 'bg-fuchsia-500/15 text-fuchsia-500' },
++  ByteDance: { letter: '豆', cls: 'bg-cyan-500/15 text-cyan-500' },
++  MiniMax: { letter: 'M', cls: 'bg-rose-500/15 text-rose-500' },
++  Xiaomi: { letter: '米', cls: 'bg-orange-500/15 text-orange-500' },
++  SenseNova: { letter: 'SN', cls: 'bg-teal-500/15 text-teal-500' },
++  Custom: { letter: 'C', cls: 'bg-muted text-muted-foreground' },
++  其它: { letter: '·', cls: 'bg-muted text-muted-foreground' },
++}
++const VENDOR_ORDER = ['OpenAI', 'Anthropic', 'xAI', 'Google', 'DeepSeek', 'Zhipu', 'Moonshot', 'Qwen', 'ByteDance', 'MiniMax', 'Xiaomi', 'SenseNova', 'Custom', '其它']
++
++const uptimeColor = (v: number | null) =>
++  v === null ? 'text-muted-foreground' : v >= 70 ? 'text-emerald-600 dark:text-emerald-400' : v >= 30 ? 'text-amber-600 dark:text-amber-400' : 'text-destructive'
++
++const stateOf = (v: number | null) =>
++  v === null
++    ? { label: '暂无数据', dot: 'bg-muted-foreground' }
++    : v >= 70
++      ? { label: '正常', dot: 'bg-emerald-500' }
++      : v >= 30
++        ? { label: '偶发波动', dot: 'bg-amber-500' }
++        : { label: '需要关注', dot: 'bg-destructive' }
++
++function Bars({ events }: { events: PlazaEvent[] }) {
++  const arr = events.slice(-20)
++  return (
++    <div className='flex h-6 items-end gap-[2px]'>
++      {Array.from({ length: 20 }).map((_, i) => {
++        const e = arr[i + Math.max(0, arr.length - 20)]
++        if (!e) return <i key={i} className='bg-muted h-1 flex-1 rounded-sm' />
++        const rate = e.total ? e.okN / e.total : 0
++        const cls = rate >= 0.99 ? 'bg-emerald-500' : rate > 0 ? 'bg-amber-500' : 'bg-destructive'
++        return (
++          <span
++            key={i}
++            title={`${new Date(e.t).toLocaleTimeString()} · ${e.okN}/${e.total}`}
++            className={cn('flex-1 rounded-sm', cls)}
++            style={{ height: `${Math.max(3, Math.round(rate * 22))}px` }}
++          />
++        )
++      })}
++    </div>
++  )
++}
++
++function GroupCard({
++  group,
++  round,
++  cheapest,
++  expanded,
++  intervalSec,
++  onToggle,
++  onUse,
++  onModels,
++  onModelSaved,
++}: {
++  group: PlazaGroup
++  round?: PlazaRound
++  cheapest: boolean
++  expanded: boolean
++  intervalSec: number
++  onToggle: () => void
++  onUse: () => void
++  onModels: () => void
++  onModelSaved: () => void
++}) {
++  const vm = VENDOR_META[group.vendor] || VENDOR_META['其它']
++  const st = stateOf(group.uptime)
++  const ft = group.firstTokenMs === null ? '—' : `${Math.round(group.firstTokenMs / 100) / 10}s`
++  const price = group.priceRep
++  // 每秒刷新倒计时
++  const [, tick] = useState(0)
++  useEffect(() => {
++    const t = setInterval(() => tick((n) => n + 1), 1000)
++    return () => clearInterval(t)
++  }, [])
++  const nextIn =
++    group.lastCheckAt && intervalSec
++      ? Math.max(0, Math.round(intervalSec - (Date.now() - group.lastCheckAt) / 1000))
++      : null
++  // 探测模型（与「分组状态」共用配置）
++  const [modelDraft, setModelDraft] = useState<string | null>(null)
++  const [saving, setSaving] = useState(false)
++  const modelValue = modelDraft ?? (group.probeModel || '')
++  const saveModel = async (m: string) => {
++    setSaving(true)
++    try {
++      await saveGroupModel(group.name, m.trim())
++      setModelDraft(null)
++      onModelSaved()
++    } finally {
++      setSaving(false)
++    }
++  }
++
++  return (
++    <Card className='flex flex-col gap-2.5'>
++      <div className='flex items-start gap-2 px-4 pt-3.5'>
++        <div className='min-w-0 flex-1'>
++          <div className='flex flex-wrap items-center gap-1.5'>
++            <span className='truncate text-sm font-bold'>{group.name}</span>
++            <span className='flex items-center gap-1 rounded border border-emerald-500/30 bg-emerald-500/5 px-1.5 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400'>
++              <span className={cn('size-1.5 rounded-full', st.dot)} />
++              {st.label}
++            </span>
++            {cheapest ? (
++              <span className='bg-amber-500/10 text-amber-600 dark:text-amber-400 rounded px-1.5 text-[10px] font-bold'>
++                最省
++              </span>
++            ) : null}
++            {round?.summary ? (
++              <span
++                title={`定时 19 针 · ${new Date(round.t).toLocaleString()} · ${round.model}`}
++                className={cn(
++                  'flex items-center gap-0.5 rounded border px-1.5 text-[10px] font-semibold tabular-nums',
++                  round.summary.score >= 85
++                    ? 'border-emerald-500/30 text-emerald-600 dark:text-emerald-400'
++                    : round.summary.score >= 60
++                      ? 'border-amber-500/30 text-amber-600 dark:text-amber-400'
++                      : 'border-destructive/30 text-destructive'
++                )}
++              >
++                <FlaskConical className='size-2.5' />
++                {round.summary.passed}/{round.summary.total} · {round.summary.score}分
++              </span>
++            ) : null}
++          </div>
++          <div className='mt-1 flex flex-wrap gap-1'>
++            <span className='bg-muted text-muted-foreground rounded px-1.5 text-[10px]'>
++              {group.vendor}
++            </span>
++            <span className='bg-muted text-muted-foreground rounded px-1.5 text-[10px]'>
++              {group.modelCount} 模型
++            </span>
++            <span className='bg-muted text-muted-foreground rounded px-1.5 text-[10px]'>
++              渠道 {group.channelEnabled}/{group.channelTotal}
++            </span>
++          </div>
++        </div>
++        <div className='flex flex-col items-end gap-1'>
++          <span className='rounded-md border border-teal-500/30 bg-teal-500/10 px-1.5 py-0.5 text-xs font-bold text-teal-600 tabular-nums dark:text-teal-400'>
++            {group.ratio === null ? '—' : `${group.ratio}×`}
++          </span>
++          <span
++            title={
++              group.scoreParts
++                ? `可用性 ${group.scoreParts.uptime ?? '—'} · 首字 ${group.scoreParts.firstToken ?? '—'} · 19针 ${group.scoreParts.probe ?? '无'} · 缓存 ${group.scoreParts.cache ?? '—'}`
++                : '暂无评分'
++            }
++            className={cn('text-[11px] font-bold tabular-nums', scoreColor(group.score))}
++          >
++            {group.score === null || group.score === undefined ? '— 分' : `${group.score} 分`}
++          </span>
++        </div>
++      </div>
++
++      <CardContent className='flex flex-col gap-2 px-4 pb-3.5'>
++        <div className='text-muted-foreground truncate text-[11px]' title={group.models.join(' · ')}>
++          {group.models.slice(0, 4).join(' · ') || '—'}
++        </div>
++
++        <div className='flex items-center gap-2.5'>
++          <span
++            className={cn(
++              'flex size-11 shrink-0 items-center justify-center rounded-lg text-base font-bold',
++              vm.cls
++            )}
++          >
++            {vm.letter}
++          </span>
++          <div className='grid flex-1 grid-cols-2 gap-x-3 gap-y-0.5 text-[11px]'>
++            <div className='flex justify-between'>
++              <span className='text-muted-foreground'>状态</span>
++              <span className='flex items-center gap-1 font-semibold'>
++                <span className={cn('size-1.5 rounded-full', st.dot)} />
++                {st.label}
++              </span>
++            </div>
++            <div className='flex justify-between'>
++              <span className='text-muted-foreground'>
++                可用率
++                <span className='text-muted-foreground/70 ml-0.5 text-[9px]'>
++                  {group.uptimeSource === 'request'
++                    ? `请求 ${group.requestSamples ?? 0}`
++                    : group.uptimeSource === 'probe'
++                      ? '探测'
++                      : ''}
++                </span>
++              </span>
++              <span
++                className={cn('font-semibold tabular-nums', uptimeColor(group.uptime))}
++                title={
++                  group.uptimeSource === 'request'
++                    ? `真实请求：${group.requestUptime}%（${group.requestSamples ?? 0} 次，失败 ${group.requestFail ?? 0}）｜探测连通率 ${group.probeUptime ?? '—'}%`
++                    : group.uptimeSource === 'probe'
++                      ? `暂无真实请求，显示探测连通率 ${group.probeUptime}%`
++                      : '暂无数据'
++                }
++              >
++                {group.uptime === null ? '—' : `${group.uptime}%`}
++              </span>
++            </div>
++            <div className='flex justify-between'>
++              <span className='text-muted-foreground'>缓存命中</span>
++              <span className='font-semibold tabular-nums'>
++                {group.cacheRate === null ? '—' : `${group.cacheRate}%`}
++              </span>
++            </div>
++            <div className='flex justify-between'>
++              <span className='text-muted-foreground'>首字</span>
++              <span className='font-semibold tabular-nums'>{ft}</span>
++            </div>
++            <div className='flex justify-between'>
++              <span className='text-muted-foreground'>延迟</span>
++              <span className='font-semibold tabular-nums'>
++                {group.avgMs === null ? '—' : `${group.avgMs}ms`}
++              </span>
++            </div>
++            <div className='flex justify-between'>
++              <span className='text-muted-foreground'>探测</span>
++              <span className='font-semibold tabular-nums'>{group.checks}</span>
++            </div>
++          </div>
++        </div>
++
++        <div>
++          <div className='text-muted-foreground mb-0.5 flex items-center justify-between text-[10px]'>
++            <span>近 {group.recent.length || 0} 次记录</span>
++            <span className='tabular-nums'>{nextIn !== null && nextIn > 0 ? `${nextIn}s 后刷新` : '即将刷新'}</span>
++          </div>
++          <Bars events={group.recent} />
++        </div>
++
++        <div className='flex items-center gap-1.5 text-[11px]'>
++          <Badge variant='outline' className='px-1.5 py-0 text-[10px]'>
++            {price ? '代表价' : '倍率'}
++          </Badge>
++          <span className='text-muted-foreground truncate'>
++            {price
++              ? `输入 $${price.inputPerM.toFixed(3)} / 1M（${price.model}）${price.isDefault ? ' · 默认倍率' : ''}`
++              : `×${group.ratio ?? '-'}`}
++          </span>
++        </div>
++
++        <div className='mt-auto flex items-center gap-1.5 pt-1'>
++          <span className='text-muted-foreground flex-1 text-[10px] tabular-nums'>
++            {group.lastCheckAt
++              ? `探针 ${new Date(group.lastCheckAt).toLocaleTimeString('zh-CN', { hour12: false })}`
++              : '未探测'}
++          </span>
++          <Button variant='outline' size='sm' className='h-7 px-2 text-xs' onClick={onToggle}>
++            <ChevronDown className={cn('size-3 transition-transform', expanded && 'rotate-180')} />
++            明细
++          </Button>
++          <Button variant='outline' size='sm' className='h-7 px-2 text-xs' onClick={onModels}>
++            模型
++          </Button>
++          <Button size='sm' className='h-7 px-2 text-xs' onClick={onUse}>
++            使用此分组
++          </Button>
++        </div>
++
++        {expanded ? (
++          <div className='mt-1 flex flex-col gap-2 border-t pt-2'>
++            {/* 探测模型（与定时 19 针共用配置） */}
++            <div className='flex flex-wrap items-center gap-1.5'>
++              <span className='text-muted-foreground text-[10px]'>探测模型</span>
++              <select
++                value=''
++                disabled={saving || !group.models.length}
++                onChange={(e) => e.target.value && void saveModel(e.target.value)}
++                className='border-input bg-background h-6 max-w-[160px] rounded border px-1 text-[10px]'
++              >
++                <option value=''>从模型列表选择…</option>
++                {group.models.slice(0, 100).map((m) => (
++                  <option key={m} value={m}>
++                    {m}
++                  </option>
++                ))}
++              </select>
++              <Input
++                value={modelValue}
++                placeholder='或手填模型名'
++                className='h-6 w-40 text-[10px]'
++                onChange={(e) => setModelDraft(e.target.value)}
++              />
++              <Button
++                variant='outline'
++                size='sm'
++                className='h-6 px-1.5 text-[10px]'
++                disabled={saving || !modelValue.trim()}
++                onClick={() => void saveModel(modelValue)}
++              >
++                保存
++              </Button>
++              {modelValue ? (
++                <Button
++                  variant='ghost'
++                  size='sm'
++                  className='text-muted-foreground h-6 px-1.5 text-[10px]'
++                  disabled={saving}
++                  onClick={() => void saveModel('')}
++                >
++                  清除
++                </Button>
++              ) : null}
++            </div>
++
++            {/* 最近一轮 19 针逐针结果 */}
++            {round ? (
++              <div className='rounded-md border px-2 py-1.5'>
++                <div className='mb-1 flex flex-wrap items-center gap-1.5 text-[10px]'>
++                  <FlaskConical className='text-muted-foreground size-3' />
++                  <span className='font-semibold'>最近一轮 19 针</span>
++                  <span className='text-muted-foreground'>
++                    {new Date(round.t).toLocaleString()} · {round.model}
++                  </span>
++                  {round.summary ? (
++                    <span className='font-semibold tabular-nums'>
++                      {round.summary.score} 分 · 通过 {round.summary.passed}/{round.summary.total} · 警告{' '}
++                      {round.summary.warned} · 失败 {round.summary.failed}
++                    </span>
++                  ) : (
++                    <span className='text-destructive'>执行失败：{round.error || '未知'}</span>
++                  )}
++                </div>
++                {round.items.length ? (
++                  <div className='grid grid-cols-1 gap-x-3 gap-y-0.5 sm:grid-cols-2'>
++                    {round.items.map((it) => {
++                      const dot =
++                        it.status === 'pass'
++                          ? 'bg-emerald-500'
++                          : it.status === 'warn'
++                            ? 'bg-amber-500'
++                            : it.status === 'skip'
++                              ? 'bg-muted-foreground/40'
++                              : 'bg-destructive'
++                      return (
++                        <div key={it.index} className='flex items-center gap-1 text-[10px]' title={it.evidence}>
++                          <span className={cn('size-1.5 flex-none rounded-full', dot)} />
++                          <span className='truncate'>{it.title}</span>
++                          <span className='text-muted-foreground ml-auto flex-none tabular-nums'>
++                            {it.latency}ms
++                          </span>
++                        </div>
++                      )
++                    })}
++                  </div>
++                ) : null}
++              </div>
++            ) : (
++              <div className='text-muted-foreground text-[10px]'>
++                还没有定时 19 针记录（管理员可在「定时探测」中启用）
++              </div>
++            )}
++
++            {/* 模型清单 */}
++            <div className='flex flex-wrap gap-1'>
++              {group.models.map((m) => (
++                <span key={m} className='bg-muted text-[10px] rounded-full border px-1.5 py-0.5' title={m}>
++                  {m}
++                </span>
++              ))}
++            </div>
++          </div>
++        ) : null}
++      </CardContent>
++    </Card>
++  )
++}
++
++export function GroupPlazaPage() {
++  const navigate = useNavigate()
++  const [win, setWin] = useState<WindowKey>('12h')
++  const [data, setData] = useState<PlazaData | null>(null)
++  const [loading, setLoading] = useState(false)
++  const [error, setError] = useState<string | null>(null)
++  const [vendor, setVendor] = useState<string>('all')
++  const [q, setQ] = useState('')
++  const [onlyOk, setOnlyOk] = useState(false)
++  const [sort, setSort] = useState('score')
++
++  const load = useCallback(async () => {
++    setLoading(true)
++    try {
++      const res = await getPlaza(win)
++      setData(res)
++      setError(null)
++    } catch (e) {
++      setError(e instanceof Error ? e.message : String(e))
++    } finally {
++      setLoading(false)
++    }
++  }, [win])
++
++  useEffect(() => {
++    void load()
++  }, [load])
++  useEffect(() => {
++    const t = setInterval(() => void load(), 30000)
++    return () => clearInterval(t)
++  }, [load])
++
++  const vendorStats = useMemo(() => {
++    const m = new Map<string, { total: number; ok: number }>()
++    for (const g of data?.groups || []) {
++      const v = m.get(g.vendor) || { total: 0, ok: 0 }
++      v.total += 1
++      if (g.uptime !== null && g.uptime >= 70) v.ok += 1
++      m.set(g.vendor, v)
++    }
++    return m
++  }, [data])
++
++  const vendors = useMemo(
++    () => [...vendorStats.keys()].sort((a, b) => VENDOR_ORDER.indexOf(a) - VENDOR_ORDER.indexOf(b)),
++    [vendorStats]
++  )
++
++  const list = useMemo(() => {
++    const groups = (data?.groups || []).filter((g) => {
++      if (vendor !== 'all' && g.vendor !== vendor) return false
++      if (onlyOk && !(g.uptime !== null && g.uptime >= 70)) return false
++      if (q) {
++        const s = q.toLowerCase()
++        if (!(g.name.toLowerCase().includes(s) || g.models.some((m) => m.toLowerCase().includes(s))))
++          return false
++      }
++      return true
++    })
++    const cmp: Record<string, (a: PlazaGroup, b: PlazaGroup) => number> = {
++      // 评分最高：可用性0.4 + 首字0.3 + 19针0.2 + 缓存0.1（后端计算）
++      score: (a, b) => (b.score ?? -1) - (a.score ?? -1),
++      // 综合推荐（兜底）：与评分同口径，无评分时按可用性+缓存粗排
++      comprehensive: (a, b) =>
++        (b.score ?? (b.uptime ?? 0) * 1.2 + (b.cacheRate ?? 0) * 0.3) -
++        (a.score ?? (a.uptime ?? 0) * 1.2 + (a.cacheRate ?? 0) * 0.3),
++      ratio: (a, b) => (a.ratio ?? 99) - (b.ratio ?? 99),
++      uptime: (a, b) => (b.uptime ?? -1) - (a.uptime ?? -1),
++      ft: (a, b) => (a.firstTokenMs ?? 99999) - (b.firstTokenMs ?? 99999),
++      cache: (a, b) => (b.cacheRate ?? -1) - (a.cacheRate ?? -1),
++      models: (a, b) => (b.modelCount ?? 0) - (a.modelCount ?? 0),
++    }
++    return [...groups].sort(cmp[sort] || cmp.score)
++  }, [data, vendor, onlyOk, q, sort])
++
++  const cheapestName = useMemo(() => {
++    const sorted = [...(data?.groups || [])].filter((g) => g.ratio !== null).sort((a, b) => (a.ratio ?? 99) - (b.ratio ?? 99))
++    return sorted[0]?.name
++  }, [data])
++
++  const stats = data?.stats
++  const useGroup = (name: string) => {
++    void navigate({ to: '/keys', search: { group: name } as never })
++  }
++
++  // 合并「分组状态」后的监控能力
++  const isAdmin = useAuthStore((s) => Boolean(s.user?.role && s.user.role >= ROLE.ADMIN))
++  const [schedOpen, setSchedOpen] = useState(false)
++  const [expanded, setExpanded] = useState<Set<string>>(new Set())
++  const toggle = (name: string) =>
++    setExpanded((prev) => {
++      const next = new Set(prev)
++      if (next.has(name)) next.delete(name)
++      else next.add(name)
++      return next
++    })
++
++  return (
++    <SectionPageLayout>
++      <SectionPageLayout.Title>分组广场</SectionPageLayout.Title>
++      <SectionPageLayout.Actions>
++        {isAdmin ? (
++          <Button variant='outline' size='sm' onClick={() => setSchedOpen(true)}>
++            <Settings2 />
++            定时探测
++          </Button>
++        ) : null}
++        <Button variant='outline' size='sm' onClick={() => void load()} disabled={loading}>
++          <RefreshCw className={loading ? 'animate-spin' : ''} />
++          刷新
++        </Button>
++      </SectionPageLayout.Actions>
++
++      <SectionPageLayout.Content>
++        <div className='flex flex-col gap-3 p-3 sm:p-4'>
++          {error ? (
++            <div className='border-destructive/30 bg-destructive/5 text-destructive rounded-lg border px-3 py-2 text-xs'>
++              接口异常：{error}
++            </div>
++          ) : null}
++
++          {/* 厂商过滤卡 */}
++          <div className='flex gap-2 overflow-x-auto pb-1'>
++            <button
++              type='button'
++              onClick={() => setVendor('all')}
++              className={cn(
++                'bg-card min-w-[112px] shrink-0 rounded-xl border px-3 py-2 text-left transition',
++                vendor === 'all' ? 'border-foreground/60' : 'hover:border-foreground/20'
++              )}
++            >
++              <div className='flex items-center gap-1.5 text-xs font-bold'>
++                <span className='bg-foreground/10 text-foreground flex size-4 items-center justify-center rounded-full text-[9px]'>
++                  全
++                </span>
++                全部
++              </div>
++              <div className='mt-1 text-sm font-bold tabular-nums'>
++                {stats?.healthy ?? 0}
++                <span className='text-muted-foreground text-[11px]'> / 共 {stats?.groups ?? 0}</span>
++              </div>
++              <div className='text-muted-foreground text-[10px]'>所有厂商分组</div>
++            </button>
++            {vendors.map((v) => {
++              const s = vendorStats.get(v) || { total: 0, ok: 0 }
++              const vm = VENDOR_META[v] || VENDOR_META['其它']
++              return (
++                <button
++                  key={v}
++                  type='button'
++                  onClick={() => setVendor(v)}
++                  className={cn(
++                    'bg-card min-w-[112px] shrink-0 rounded-xl border px-3 py-2 text-left transition',
++                    vendor === v ? 'border-foreground/60' : 'hover:border-foreground/20'
++                  )}
++                >
++                  <div className='flex items-center gap-1.5 text-xs font-bold'>
++                    <span className={cn('flex size-4 items-center justify-center rounded-full text-[9px]', vm.cls)}>
++                      {vm.letter}
++                    </span>
++                    <span className='truncate'>{v}</span>
++                  </div>
++                  <div className='mt-1 text-sm font-bold tabular-nums'>
++                    {s.ok}
++                    <span className='text-muted-foreground text-[11px]'> / 共 {s.total}</span>
++                  </div>
++                  <div className='text-muted-foreground text-[10px]'>
++                    共 {s.total} 组，当前 {s.ok} 组可用
++                  </div>
++                </button>
++              )
++            })}
++          </div>
++
++          {/* 统计条 */}
++          <Card>
++            <div className='flex flex-wrap items-center gap-x-5 gap-y-2 px-4 py-2.5'>
++              <div className='flex items-center gap-2'>
++                <svg viewBox='0 0 40 40' className='size-9'>
++                  <circle cx='20' cy='20' r='16' fill='none' className='stroke-muted' strokeWidth='4' />
++                  <circle
++                    cx='20'
++                    cy='20'
++                    r='16'
++                    fill='none'
++                    strokeWidth='4'
++                    strokeLinecap='round'
++                    className={
++                      stats?.uptime === null || stats?.uptime === undefined
++                        ? 'stroke-muted-foreground'
++                        : stats.uptime >= 70
++                          ? 'stroke-emerald-500'
++                          : stats.uptime >= 30
++                            ? 'stroke-amber-500'
++                            : 'stroke-destructive'
++                    }
++                    strokeDasharray={`${Math.max(0, Math.min(100, stats?.uptime ?? 0)).toFixed(1)} 100`}
++                    transform='rotate(-90 20 20)'
++                  />
++                </svg>
++                <div>
++                  <div className='text-sm font-bold tabular-nums'>
++                    {stats?.uptime === null || stats?.uptime === undefined ? '—' : `${stats.uptime}%`}
++                  </div>
++                  <div className='text-muted-foreground text-[10px]'>
++                    {win} ·{' '}
++                    {stats?.uptimeSource === 'request'
++                      ? `请求可用（${stats.requestSamples ?? 0} 次）`
++                      : stats?.uptimeSource === 'probe'
++                        ? '探测连通'
++                        : '暂无数据'}
++                  </div>
++                </div>
++              </div>
++              <div className='text-xs'>
++                <span className='font-bold tabular-nums'>{stats?.probes ?? '—'}</span>{' '}
++                <span className='text-muted-foreground'>探测样本</span>
++              </div>
++              <div className='text-xs'>
++                <span className='font-bold tabular-nums'>{stats?.healthy ?? '—'}</span>{' '}
++                <span className='text-muted-foreground'>平台推荐</span>
++              </div>
++              <div className='text-xs'>
++                <span className='font-bold tabular-nums'>
++                  {stats?.cacheRate === null || stats?.cacheRate === undefined ? '—' : `${stats.cacheRate}%`}
++                </span>{' '}
++                <span className='text-muted-foreground'>整体缓存率</span>
++              </div>
++              <div className='text-xs'>
++                <span className='font-bold tabular-nums'>
++                  {stats?.firstTokenMs ? `${Math.round(stats.firstTokenMs / 100) / 10}s` : '—'}
++                </span>{' '}
++                <span className='text-muted-foreground'>首字中位</span>
++              </div>
++              {data?.probeModel ? (
++                <div className='text-xs'>
++                  <span className='font-bold'>{data.probeModel}</span>{' '}
++                  <span className='text-muted-foreground'>探测模型</span>
++                </div>
++              ) : null}
++              <div className='text-muted-foreground flex flex-wrap items-center gap-3 text-[11px]'>
++                <span className='flex items-center gap-1'>
++                  <span className='size-1.5 rounded-full bg-emerald-500' />正常 <b>{stats?.healthy ?? 0}</b>
++                </span>
++                <span className='flex items-center gap-1'>
++                  <span className='size-1.5 rounded-full bg-amber-500' />偶发波动 <b>{stats?.warn ?? 0}</b>
++                </span>
++                <span className='flex items-center gap-1'>
++                  <span className='bg-destructive size-1.5 rounded-full' />需要关注 <b>{stats?.down ?? 0}</b>
++                </span>
++                <span className='flex items-center gap-1'>
++                  <span className='bg-muted-foreground/50 size-1.5 rounded-full' />暂无数据 <b>{stats?.none ?? 0}</b>
++                </span>
++              </div>
++              <span className='text-muted-foreground ml-auto text-[11px] tabular-nums'>
++                更新于 {data ? new Date(data.updatedAt).toLocaleString('zh-CN', { hour12: false }) : '…'}
++              </span>
++            </div>
++          </Card>
++
++          {/* 工具栏 */}
++          <div className='flex flex-wrap items-center gap-2'>
++            <div className='bg-muted flex rounded-lg p-0.5'>
++              {WINDOWS.map((w) => (
++                <button
++                  key={w}
++                  type='button'
++                  onClick={() => setWin(w)}
++                  className={cn(
++                    'rounded-md px-2.5 py-1 text-[11px] font-semibold transition',
++                    win === w ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground'
++                  )}
++                >
++                  {w}
++                </button>
++              ))}
++            </div>
++            <Select value={sort} onValueChange={setSort}>
++              <SelectTrigger className='h-8 w-[132px] text-xs'>
++                <span>{SORT_LABELS[sort] || '综合推荐'}</span>
++              </SelectTrigger>
++              <SelectContent>
++                <SelectItem value='score'>评分最高</SelectItem>
++                <SelectItem value='comprehensive'>综合推荐</SelectItem>
++                <SelectItem value='ratio'>倍率最低（最省）</SelectItem>
++                <SelectItem value='uptime'>可用率最高</SelectItem>
++                <SelectItem value='ft'>首字最快</SelectItem>
++                <SelectItem value='cache'>缓存命中最高</SelectItem>
++                <SelectItem value='models'>模型最多</SelectItem>
++              </SelectContent>
++            </Select>
++            <div className='relative'>
++              <Search className='text-muted-foreground absolute top-2 left-2 size-3.5' />
++              <Input
++                value={q}
++                onChange={(e) => setQ(e.target.value)}
++                placeholder='搜索分组或模型…'
++                className='h-8 w-[200px] pl-7 text-xs'
++              />
++            </div>
++            <label className='text-muted-foreground flex items-center gap-1.5 text-xs select-none'>
++              <input
++                type='checkbox'
++                checked={onlyOk}
++                onChange={(e) => setOnlyOk(e.target.checked)}
++                className='accent-primary size-3.5'
++              />
++              只看可用
++            </label>
++            <span className='text-muted-foreground ml-auto text-[11px]'>共 {list.length} 组</span>
++          </div>
++
++          {/* 智能分组提示条 */}
++          <div className='flex flex-wrap items-center gap-2.5 rounded-xl border border-blue-500/20 bg-gradient-to-r from-blue-500/5 to-transparent px-4 py-2.5'>
++            <span className='flex size-7 items-center justify-center rounded-lg bg-slate-900 text-white'>
++              <Sparkles className='size-3.5' />
++            </span>
++            <div>
++              <div className='flex items-center gap-1.5 text-xs font-bold'>
++                智能分组
++                <Badge variant='outline' className='border-amber-500/40 text-[10px] text-amber-600 dark:text-amber-400'>
++                  按策略路由
++                </Badge>
++              </div>
++              <div className='text-muted-foreground text-[11px]'>
++                一次选多个分组：按倍率、价格或缓存命中率优先路由，候选全挂自动降级
++              </div>
++            </div>
++            <div className='ml-auto'>
++              <Button size='sm' className='h-7 text-xs' onClick={() => void navigate({ to: '/keys' })}>
++                创建 API 密钥
++              </Button>
++            </div>
++          </div>
++
++          {/* 分组卡片 */}
++          {list.length ? (
++            <div className='grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3'>
++              {list.map((g) => (
++                <GroupCard
++                  key={g.name}
++                  group={g}
++                  round={data?.probeReports?.[g.name]}
++                  cheapest={g.name === cheapestName}
++                  expanded={expanded.has(g.name)}
++                  intervalSec={data?.intervalSec ?? 180}
++                  onToggle={() => toggle(g.name)}
++                  onUse={() => useGroup(g.name)}
++                  onModels={() => toggle(g.name)}
++                  onModelSaved={() => void load()}
++                />
++              ))}
++            </div>
++          ) : (
++            <Card>
++              <div className='text-muted-foreground px-6 py-14 text-center text-xs'>没有匹配的分组</div>
++            </Card>
++          )}
++
++          <ProbeSchedulerDialog
++            open={schedOpen}
++            groups={data?.groups || []}
++            onOpenChange={setSchedOpen}
++            onSaved={() => void load()}
++          />
++        </div>
++      </SectionPageLayout.Content>
++    </SectionPageLayout>
++  )
++}
 diff --git a/web/src/features/keys/api.ts b/web/src/features/keys/api.ts
 index 0f90490..675057e 100644
 --- a/web/src/features/keys/api.ts
@@ -2030,8 +3701,52 @@ index 709bb42..f1db923 100644
              />
            )
          },
+diff --git a/web/src/features/keys/components/api-keys-dialogs.tsx b/web/src/features/keys/components/api-keys-dialogs.tsx
+index ae45cdf..e3132e1 100644
+--- a/web/src/features/keys/components/api-keys-dialogs.tsx
++++ b/web/src/features/keys/components/api-keys-dialogs.tsx
+@@ -16,6 +16,9 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
+ 
+ For commercial licensing, please contact support@quantumnous.com
+ */
++import { useEffect, useRef, useState } from 'react'
++import { useNavigate, useSearch } from '@tanstack/react-router'
++
+ import { ApiKeysDeleteDialog } from './api-keys-delete-dialog'
+ import { ApiKeysMutateDrawer } from './api-keys-mutate-drawer'
+ import { useApiKeys } from './api-keys-provider'
+@@ -23,6 +26,21 @@ import { CCSwitchDialog } from './dialogs/cc-switch-dialog'
+ 
+ export function ApiKeysDialogs() {
+   const { open, setOpen, currentRow, resolvedKey } = useApiKeys()
++  const search = useSearch({ strict: false }) as { group?: string }
++  const navigate = useNavigate()
++  const autoOpened = useRef<string | null>(null)
++  const [presetGroup, setPresetGroup] = useState<string | null>(null)
++
++  // 从分组广场跳转过来（/keys?group=xxx）：自动打开创建抽屉并预选该分组
++  useEffect(() => {
++    const g = search?.group
++    if (!g || autoOpened.current === g) return
++    autoOpened.current = g
++    setPresetGroup(g)
++    setOpen('create')
++    // 打开后清掉 URL 参数，避免后续刷新反复弹窗
++    void navigate({ to: '/keys', search: {} as never, replace: true })
++  }, [search?.group, setOpen, navigate])
+ 
+   return (
+     <>
+@@ -30,6 +48,7 @@ export function ApiKeysDialogs() {
+         open={open === 'create' || open === 'update'}
+         onOpenChange={(isOpen) => !isOpen && setOpen(null)}
+         currentRow={open === 'update' ? currentRow || undefined : undefined}
++        presetGroup={open === 'create' ? presetGroup : undefined}
+       />
+       <ApiKeysDeleteDialog />
+       <CCSwitchDialog
 diff --git a/web/src/features/keys/components/api-keys-mutate-drawer.tsx b/web/src/features/keys/components/api-keys-mutate-drawer.tsx
-index 684cef5..2c0c258 100644
+index 684cef5..383ea61 100644
 --- a/web/src/features/keys/components/api-keys-mutate-drawer.tsx
 +++ b/web/src/features/keys/components/api-keys-mutate-drawer.tsx
 @@ -78,6 +78,7 @@ import {
@@ -2042,7 +3757,15 @@ index 684cef5..2c0c258 100644
  } from '../api'
  import { ERROR_MESSAGES, SUCCESS_MESSAGES } from '../constants'
  import {
-@@ -93,7 +94,7 @@ import {
+@@ -86,6 +87,7 @@ import {
+   getApiKeyFormDefaultValues,
+   transformFormDataToPayload,
+   transformApiKeyToFormDefaults,
++  DEFAULT_AUTO_SWITCH_RULE,
+ } from '../lib'
+ import type { ApiKey } from '../types'
+ import {
+@@ -93,18 +95,21 @@ import {
    type ApiKeyGroupOption,
  } from './api-key-group-combobox'
  import { useApiKeys } from './api-keys-provider'
@@ -2051,7 +3774,21 @@ index 684cef5..2c0c258 100644
  
  type ApiKeyMutateDrawerProps = {
    open: boolean
-@@ -112,6 +113,8 @@ export function ApiKeysMutateDrawer({
+   onOpenChange: (open: boolean) => void
+   currentRow?: ApiKey
++  /** 从分组广场跳转时预选的单个分组名 */
++  presetGroup?: string | null
+ }
+ 
+ export function ApiKeysMutateDrawer({
+   open,
+   onOpenChange,
+   currentRow,
++  presetGroup,
+ }: ApiKeyMutateDrawerProps) {
+   const { t } = useTranslation()
+   const isUpdate = !!currentRow
+@@ -112,6 +117,8 @@ export function ApiKeysMutateDrawer({
    const { triggerRefresh } = useApiKeys()
    const { status, loading: statusLoading } = useStatus()
    const [isSubmitting, setIsSubmitting] = useState(false)
@@ -2060,7 +3797,7 @@ index 684cef5..2c0c258 100644
    const [advancedOpen, setAdvancedOpen] = useState(false)
    const [initializedTarget, setInitializedTarget] = useState<string | null>(
      null
-@@ -200,6 +203,21 @@ export function ApiKeysMutateDrawer({
+@@ -200,6 +207,26 @@ export function ApiKeysMutateDrawer({
      [t, maxAutoGroups]
    )
  
@@ -2068,12 +3805,17 @@ index 684cef5..2c0c258 100644
 +  // 避免用户只看到一个 default 分组、误以为无法多选。
 +  const buildCreateDefaults = () => {
 +    const base = getApiKeyFormDefaultValues(defaultUseAutoGroup && backendHasAuto)
++    // 从分组广场「使用此分组」跳转过来：预选该分组（若仍可用）
++    if (presetGroup && availableAutoGroupNames.includes(presetGroup)) {
++      return { ...base, group: presetGroup }
++    }
 +    if (base.group === 'auto' || availableAutoGroupNames.length < 2) return base
++    // 默认「全选并自动跟随可用分组」：不预填具体分组，后续新增分组也自动纳入
 +    return {
 +      ...base,
 +      group: 'auto',
-+      auto_groups_mode: 'custom' as const,
-+      auto_groups: availableAutoGroupNames.slice(0, maxAutoGroups),
++      auto_groups_mode: 'inherit' as const,
++      auto_groups: [],
 +      cross_group_retry: true,
 +      auto_fallback: true,
 +    }
@@ -2082,7 +3824,7 @@ index 684cef5..2c0c258 100644
    const form = useForm<ApiKeyFormValues>({
      resolver: zodResolver(schema),
      defaultValues: getApiKeyFormDefaultValues(defaultUseAutoGroup),
-@@ -208,9 +226,7 @@ export function ApiKeysMutateDrawer({
+@@ -208,9 +235,7 @@ export function ApiKeysMutateDrawer({
    // Load existing data when updating
    useEffect(() => {
      if (!open) {
@@ -2093,7 +3835,7 @@ index 684cef5..2c0c258 100644
        setInitializedTarget(null)
        return
      }
-@@ -239,9 +255,7 @@ export function ApiKeysMutateDrawer({
+@@ -239,9 +264,7 @@ export function ApiKeysMutateDrawer({
          setInitializedTarget(target)
        }
      } else {
@@ -2104,7 +3846,7 @@ index 684cef5..2c0c258 100644
        setInitializedTarget(target)
      }
    }, [
-@@ -417,101 +431,103 @@ export function ApiKeysMutateDrawer({
+@@ -417,101 +440,124 @@ export function ApiKeysMutateDrawer({
                <FormField
                  control={form.control}
                  name='group'
@@ -2133,7 +3875,16 @@ index 684cef5..2c0c258 100644
 +                          autoFallback: form.watch('auto_fallback') ?? true,
 +                          maxRatio: maxRatioText,
 +                          strategy:
-+                            form.watch('auto_group_strategy') ?? 'ratio',
++                            form.watch('auto_group_strategy') ?? 'score',
++                          // 旧令牌可能缺少降级/评估/冷却/权重字段，这里合并默认值
++                          autoSwitch: {
++                            ...DEFAULT_AUTO_SWITCH_RULE,
++                            ...(form.watch('auto_switch_rule') ?? {}),
++                            weights: {
++                              ...DEFAULT_AUTO_SWITCH_RULE.weights,
++                              ...(form.watch('auto_switch_rule')?.weights ?? {}),
++                            },
++                          },
 +                        }}
 +                        onChange={(next) => {
 +                          form.setValue('group', next.group, {
@@ -2152,9 +3903,12 @@ index 684cef5..2c0c258 100644
                            })
 +                          form.setValue(
 +                            'auto_group_strategy',
-+                            next.strategy ?? 'ratio',
++                            next.strategy ?? 'score',
 +                            { shouldDirty: true }
 +                          )
++                          form.setValue('auto_switch_rule', next.autoSwitch, {
++                            shouldDirty: true,
++                          })
 +                          form.setValue(
 +                            'cross_group_retry',
 +                            next.group === 'auto',
@@ -2166,9 +3920,18 @@ index 684cef5..2c0c258 100644
                        />
                      </FormControl>
 +                    <FormDescription>
-+                      {t(
-+                        'Pick one group, or several: traffic always starts from the cheapest one and fails over automatically.'
-+                      )}
++                      {(() => {
++                        const s = form.watch('auto_group_strategy') ?? 'score'
++                        const key =
++                          s === 'score'
++                            ? 'Pick one group, or several: traffic starts from the group with the highest status score and fails over automatically.'
++                            : s === 'cache'
++                              ? 'Pick one group, or several: traffic starts from the group with the highest cache hit rate and fails over automatically.'
++                              : s === 'price'
++                                ? 'Pick one group, or several: traffic starts from the group with the lowest group ratio and fails over automatically.'
++                                : 'Pick one group, or several: traffic always starts from the cheapest one and fails over automatically.'
++                        return t(key)
++                      })()}
 +                    </FormDescription>
                      <FormMessage />
                    </FormItem>
@@ -2288,19 +4051,54 @@ index 684cef5..2c0c258 100644
                  control={form.control}
 diff --git a/web/src/features/keys/components/group-strategy-picker.tsx b/web/src/features/keys/components/group-strategy-picker.tsx
 new file mode 100644
-index 0000000..44d144c
+index 0000000..a066631
 --- /dev/null
 +++ b/web/src/features/keys/components/group-strategy-picker.tsx
-@@ -0,0 +1,295 @@
-+import { useMemo } from 'react'
-+import { ChevronRight, Layers, ShieldAlert } from 'lucide-react'
+@@ -0,0 +1,880 @@
++import { useEffect, useMemo, useState } from 'react'
++import type { ReactNode } from 'react'
++import { ChevronRight, Gauge, Layers, ShieldAlert } from 'lucide-react'
 +import { useTranslation } from 'react-i18next'
 +
 +import { Input } from '@/components/ui/input'
 +import { Switch } from '@/components/ui/switch'
++import { api } from '@/lib/http-client'
 +import { cn } from '@/lib/utils'
 +
 +import type { ApiKeyGroupOption } from './api-key-group-combobox'
++import { DEFAULT_AUTO_SWITCH_WEIGHTS } from '../lib/api-key-form'
++
++/** 综合评分权重（与后端 model.AutoSwitchWeights 对应） */
++export type AutoSwitchWeightsValue = {
++  uptime: number
++  ft: number
++  probe: number
++  cache: number
++  ratio: number
++}
++
++/** 质量自动切换规则（与后端 model.AutoSwitchRule 对应） */
++export type AutoSwitchRuleValue = {
++  enabled: boolean
++  window: 'count' | 'time'
++  count: number
++  minutes: number
++  ft_ms: number
++  min_score: number
++  min_cache: number
++  /** 参与判定的阈值项：ft / score / cache */
++  checks: string[]
++  /** 连续上游故障降级次数 */
++  degrade_threshold: number
++  /** 每完成多少次请求评估一次 */
++  eval_every: number
++  /** 切换冷却（分钟） */
++  cooldown_min: number
++  /** 选组统计窗口 */
++  score_window: '1h' | '6h' | '12h' | '24h'
++  /** 综合评分权重 */
++  weights: AutoSwitchWeightsValue
++}
 +
 +export type GroupStrategyValue = {
 +  /** 令牌分组：具体分组名，或 'auto' 表示智能分组 */
@@ -2313,30 +4111,38 @@ index 0000000..44d144c
 +  autoFallback: boolean
 +  /** 最高可接受倍率（仅用于筛选候选，空表示不限） */
 +  maxRatio: string
-+  /** 候选链排序策略：ratio 倍率升序 / price 分组倍率升序 / cache 缓存率降序 */
-+  strategy: 'ratio' | 'price' | 'cache'
++  /** 候选链排序策略：ratio 倍率 / price 分组倍率 / cache 缓存率 / score 状态评分 */
++  strategy: 'ratio' | 'price' | 'cache' | 'score'
++  /** 质量自动切换规则 */
++  autoSwitch: AutoSwitchRuleValue
 +}
 +
 +const STRATEGY_OPTIONS: Array<{
 +  value: GroupStrategyValue['strategy']
 +  labelKey: string
-+  descKey: string
 +}> = [
-+  {
-+    value: 'ratio',
-+    labelKey: 'By ratio (cheapest first)',
-+    descKey: 'User-perceived group ratio, ascending',
-+  },
-+  {
-+    value: 'price',
-+    labelKey: 'By price (group ratio)',
-+    descKey: 'Raw GroupRatio, ascending',
-+  },
-+  {
-+    value: 'cache',
-+    labelKey: 'By cache hit rate',
-+    descKey: 'Higher cache hit rate first (last 60 requests)',
-+  },
++  { value: 'score', labelKey: 'Comprehensive score' },
++  { value: 'ratio', labelKey: 'By ratio (cheapest first)' },
++  { value: 'price', labelKey: 'By price (group ratio)' },
++  { value: 'cache', labelKey: 'By cache hit rate' },
++]
++
++const DEFAULT_CHECKS = ['ft', 'score', 'cache']
++const VENDOR_ORDER = [
++  'OpenAI',
++  'Anthropic',
++  'Google',
++  'xAI',
++  'DeepSeek',
++  'Zhipu',
++  'Xiaomi',
++  'Moonshot',
++  'Qwen',
++  'ByteDance',
++  'MiniMax',
++  'Meta',
++  'Mistral',
++  '其它',
 +]
 +
 +type GroupStrategyPickerProps = {
@@ -2350,6 +4156,97 @@ index 0000000..44d144c
 +  if (ratio === undefined || ratio === '') return null
 +  const n = Number(ratio)
 +  return Number.isFinite(n) ? n : null
++}
++
++/** 分组当前指标（用于按策略预览流量顺序） */
++type GroupMetric = {
++  vendor: string | null
++  score: number | null
++  cacheRate: number | null
++  rawRatio: number | null
++}
++
++// 模块级缓存：抽屉反复开关不必重复请求
++let metricCache: { at: number; map: Record<string, GroupMetric> } | null = null
++let metricInflight: Promise<Record<string, GroupMetric>> | null = null
++
++async function loadGroupMetrics(): Promise<Record<string, GroupMetric>> {
++  if (metricCache && Date.now() - metricCache.at < 30_000) return metricCache.map
++  if (metricInflight) return metricInflight
++  metricInflight = api
++    .get('/api/gateway/group-scores?window=24h')
++    .then((res) => {
++      const map: Record<string, GroupMetric> = {}
++      for (const g of res.data?.groups || []) {
++        map[g.name] = {
++          vendor: g.vendor || null,
++          score: typeof g.score === 'number' ? g.score : null,
++          cacheRate: typeof g.cacheRate === 'number' ? g.cacheRate : null,
++          rawRatio: typeof g.ratio === 'number' ? g.ratio : null,
++        }
++      }
++      metricCache = { at: Date.now(), map }
++      return map
++    })
++    .catch(() => ({}))
++    .finally(() => {
++      metricInflight = null
++    })
++  return metricInflight
++}
++
++/** 小号下拉：参考站是右对齐的原生下拉 */
++function MiniSelect({
++  value,
++  disabled,
++  onChange,
++  children,
++  className,
++}: {
++  value: string
++  disabled?: boolean
++  onChange: (v: string) => void
++  children: ReactNode
++  className?: string
++}) {
++  return (
++    <select
++      value={value}
++      disabled={disabled}
++      onChange={(e) => onChange(e.target.value)}
++      className={cn(
++        'border-input bg-background h-7 rounded-md border px-1.5 text-xs',
++        className
++      )}
++    >
++      {children}
++    </select>
++  )
++}
++
++/** 一行：左侧标签，右侧输入/下拉 */
++function Row({
++  label,
++  children,
++  hint,
++}: {
++  label: ReactNode
++  children: ReactNode
++  hint?: string
++}) {
++  return (
++    <div className='flex items-center justify-between gap-3'>
++      <div className='min-w-0'>
++        <div className='truncate text-[11px] leading-tight'>{label}</div>
++        {hint ? (
++          <div className='text-muted-foreground text-[10px] leading-tight'>
++            {hint}
++          </div>
++        ) : null}
++      </div>
++      <div className='flex shrink-0 items-center gap-1.5'>{children}</div>
++    </div>
++  )
 +}
 +
 +export function GroupStrategyPicker({
@@ -2385,12 +4282,95 @@ index 0000000..44d144c
 +    [candidates, value.autoGroups]
 +  )
 +
++  // 分组当前评分/缓存/原始倍率/厂商：用于按策略预览真实流量顺序与厂商分区
++  const [metrics, setMetrics] = useState<Record<string, GroupMetric>>(
++    () => metricCache?.map || {}
++  )
++  useEffect(() => {
++    if (!isAuto) return
++    let alive = true
++    void loadGroupMetrics().then((m) => {
++      if (alive) setMetrics(m)
++    })
++    return () => {
++      alive = false
++    }
++  }, [isAuto])
++
++  const strategy = value.strategy ?? 'score'
++  const rule = value.autoSwitch
++  const weights = rule.weights ?? DEFAULT_AUTO_SWITCH_WEIGHTS
++  const checks = rule.checks ?? DEFAULT_CHECKS
++  const weightSum =
++    weights.uptime + weights.ft + weights.probe + weights.cache + weights.ratio
++
++  const patchRule = (patch: Partial<AutoSwitchRuleValue>) =>
++    onChange({ ...value, autoSwitch: { ...rule, ...patch } })
++  const patchWeights = (
++    key: keyof AutoSwitchWeightsValue,
++    raw: string
++  ) => {
++    const n = Math.max(0, Math.min(100, Math.round(Number(raw) || 0)))
++    patchRule({ weights: { ...weights, [key]: n } })
++  }
++  const toggleCheck = (key: string) =>
++    patchRule({
++      checks: checks.includes(key)
++        ? checks.filter((c) => c !== key)
++        : [...checks, key],
++    })
++
++  const orderedSelected = useMemo(() => {
++    const of = (name: string): GroupMetric =>
++      metrics[name] || { vendor: null, score: null, cacheRate: null, rawRatio: null }
++    const desc = (a: number | null, b: number | null) =>
++      (b ?? -Infinity) - (a ?? -Infinity)
++    return [...selected].sort((a, b) => {
++      if (strategy === 'score') {
++        const d = desc(of(a.value).score, of(b.value).score)
++        if (d !== 0) return d
++      } else if (strategy === 'cache') {
++        const d = desc(of(a.value).cacheRate, of(b.value).cacheRate)
++        if (d !== 0) return d
++      } else if (strategy === 'price') {
++        const ra = of(a.value).rawRatio ?? a.ratioNum ?? Number.MAX_SAFE_INTEGER
++        const rb = of(b.value).rawRatio ?? b.ratioNum ?? Number.MAX_SAFE_INTEGER
++        if (ra !== rb) return ra - rb
++      } else {
++        const ra = a.ratioNum ?? Number.MAX_SAFE_INTEGER
++        const rb = b.ratioNum ?? Number.MAX_SAFE_INTEGER
++        if (ra !== rb) return ra - rb
++      }
++      return a.value.localeCompare(b.value)
++    })
++  }, [selected, strategy, metrics])
++
++  // 按厂商分区（参考站样式）：厂商来自门户评分接口，缺失归入「其它」
++  const vendorSections = useMemo(() => {
++    const map = new Map<string, typeof visible>()
++    for (const c of visible) {
++      const vendor = metrics[c.value]?.vendor || '其它'
++      if (!map.has(vendor)) map.set(vendor, [])
++      map.get(vendor)!.push(c)
++    }
++    const rank = (v: string) => {
++      const i = VENDOR_ORDER.indexOf(v)
++      return i < 0 ? VENDOR_ORDER.length : i
++    }
++    return [...map.entries()].sort(
++      (a, b) => rank(a[0]) - rank(b[0]) || a[0].localeCompare(b[0])
++    )
++  }, [visible, metrics])
++
 +  const toggle = (name: string) => {
 +    const next = value.autoGroups.includes(name)
 +      ? value.autoGroups.filter((g) => g !== name)
 +      : [...value.autoGroups, name]
 +    onChange({ ...value, autoGroups: next, mode: 'custom' })
 +  }
++
++  const followAll = () =>
++    onChange({ ...value, autoGroups: [], mode: 'inherit' })
 +
 +  return (
 +    <div className='flex flex-col gap-2.5'>
@@ -2445,123 +4425,491 @@ index 0000000..44d144c
 +        </select>
 +      ) : (
 +        <>
-+          {/* 排序策略 */}
-+          <div>
-+            <div className='mb-1 text-xs font-medium'>
-+              {t('Traffic ordering strategy')}
-+            </div>
-+            <div className='grid grid-cols-3 gap-1.5'>
-+              {STRATEGY_OPTIONS.map((opt) => (
-+                <button
-+                  key={opt.value}
-+                  type='button'
-+                  disabled={disabled}
-+                  title={t(opt.descKey)}
-+                  onClick={() =>
-+                    onChange({ ...value, strategy: opt.value })
-+                  }
-+                  className={cn(
-+                    'rounded-md border px-1.5 py-1.5 text-[11px] font-medium transition',
-+                    (value.strategy ?? 'ratio') === opt.value
-+                      ? 'border-primary/60 bg-primary/5 text-foreground'
-+                      : 'text-muted-foreground hover:bg-muted/40'
-+                  )}
-+                >
-+                  {t(opt.labelKey)}
-+                </button>
-+              ))}
-+            </div>
-+          </div>
-+
-+          <div className='flex items-center gap-2'>
-+            <span className='shrink-0 text-xs font-medium'>
-+              {t('Max acceptable ratio')}
-+            </span>
++          {/* 最高可接受倍率 */}
++          <Row label={t('Max acceptable ratio')}>
 +            <Input
 +              value={value.maxRatio}
 +              disabled={disabled}
-+              onChange={(e) =>
-+                onChange({ ...value, maxRatio: e.target.value })
-+              }
-+              placeholder={t('No limit')}
-+              className='h-8 w-24 text-xs'
++              placeholder={t('Unlimited')}
 +              inputMode='decimal'
++              className='h-7 w-20 text-xs'
++              onChange={(e) => onChange({ ...value, maxRatio: e.target.value })}
 +            />
-+            <span className='text-muted-foreground text-[11px]'>
-+              {t('Filters candidates only')}
++            <span className='text-muted-foreground text-[10px]'>
++              {t('Filter only, not saved to the key')}
++            </span>
++          </Row>
++
++          {/* 全选并跟随 */}
++          <button
++            type='button'
++            disabled={disabled}
++            onClick={followAll}
++            className={cn(
++              'w-full rounded-md border px-2 py-1.5 text-xs font-semibold transition',
++              value.mode === 'inherit'
++                ? 'border-primary/50 bg-primary/5 text-foreground'
++                : 'border-input hover:bg-muted/50'
++            )}
++          >
++            {t('Select all and follow available groups')}
++          </button>
++          <div className='text-muted-foreground text-[10.5px] leading-relaxed'>
++            {value.mode === 'inherit'
++              ? t(
++                  'Following all authorized groups, including ones added later. Tick a group below to switch to manual selection.'
++                )
++              : t(
++                  'Manual selection. Click the button above to follow all authorized groups again.'
++                )}
++          </div>
++
++          {/* 分组列表：按厂商分区 */}
++          <div className='max-h-64 overflow-y-auto rounded-lg border'>
++            {vendorSections.map(([vendor, list]) => (
++              <div key={vendor}>
++                <div className='bg-muted/60 text-foreground sticky top-0 z-10 border-b px-3 py-1 text-[11px] font-semibold'>
++                  {vendor}
++                </div>
++                {list.map((c) => {
++                  const checked = value.autoGroups.includes(c.value)
++                  return (
++                    <label
++                      key={c.value}
++                      className={cn(
++                        'flex cursor-pointer items-center gap-2.5 border-b px-3 py-2 last:border-b-0',
++                        checked ? 'bg-primary/5' : 'hover:bg-muted/40'
++                      )}
++                    >
++                      <input
++                        type='checkbox'
++                        checked={checked}
++                        disabled={disabled}
++                        onChange={() => toggle(c.value)}
++                        className='accent-primary size-3.5'
++                      />
++                      <Layers className='text-muted-foreground size-3.5 shrink-0' />
++                      <div className='min-w-0 flex-1'>
++                        <div className='truncate text-xs font-medium'>
++                          {c.label}
++                        </div>
++                        {c.desc && c.desc !== c.label ? (
++                          <div className='text-muted-foreground truncate text-[11px]'>
++                            {c.desc}
++                          </div>
++                        ) : null}
++                      </div>
++                      <span className='text-xs font-semibold tabular-nums'>
++                        {c.ratioNum ?? '-'}x
++                      </span>
++                    </label>
++                  )
++                })}
++              </div>
++            ))}
++            {!vendorSections.length ? (
++              <div className='text-muted-foreground px-3 py-6 text-center text-[11px]'>
++                {t('No groups match the current filter')}
++              </div>
++            ) : null}
++          </div>
++
++          {/* 候选分组统计 */}
++          <div className='text-[11px]'>
++            <span className='text-muted-foreground'>{t('Candidate groups:')}</span>{' '}
++            <span className='text-amber-600 font-medium dark:text-amber-400'>
++              {value.mode === 'inherit'
++                ? t('All authorized groups')
++                : `${value.autoGroups.length} ${t('selected')}`}
 +            </span>
 +          </div>
 +
-+          <div className='max-h-56 overflow-auto rounded-lg border'>
-+            {visible.length === 0 ? (
-+              <div className='text-muted-foreground px-3 py-6 text-center text-xs'>
-+                {t('No group matches the ratio cap')}
-+              </div>
-+            ) : (
-+              visible.map((c) => {
-+                const checked = value.autoGroups.includes(c.value)
-+                return (
-+                  <label
-+                    key={c.value}
-+                    className={cn(
-+                      'flex cursor-pointer items-center gap-2.5 border-b px-3 py-2 last:border-b-0',
-+                      checked ? 'bg-primary/5' : 'hover:bg-muted/40'
-+                    )}
-+                  >
-+                    <input
-+                      type='checkbox'
-+                      checked={checked}
-+                      disabled={disabled}
-+                      onChange={() => toggle(c.value)}
-+                      className='accent-primary size-3.5'
-+                    />
-+                    <Layers className='text-muted-foreground size-3.5 shrink-0' />
-+                    <div className='min-w-0 flex-1'>
-+                      <div className='truncate text-xs font-medium'>
-+                        {c.label}
-+                      </div>
-+                      {c.desc ? (
-+                        <div className='text-muted-foreground truncate text-[11px]'>
-+                          {c.desc}
-+                        </div>
-+                      ) : null}
-+                    </div>
-+                    <span className='text-xs font-semibold tabular-nums'>
-+                      {c.ratioNum ?? '-'}x
-+                    </span>
-+                  </label>
-+                )
-+              })
-+            )}
-+          </div>
-+
++          {/* 流量顺序预览 */}
 +          <div className='text-[11px] leading-relaxed'>
 +            <span className='text-muted-foreground'>
-+              {(value.strategy ?? 'ratio') === 'cache'
-+                ? t('Traffic order (higher cache hit rate first)')
-+                : t('Traffic order (cheapest first)')}
-+              ：
++              {strategy === 'score'
++                ? t('Traffic order (status score first)')
++                : strategy === 'cache'
++                  ? t('Traffic order (higher cache hit rate first)')
++                  : strategy === 'price'
++                    ? t('Traffic order (group ratio first)')
++                    : t('Traffic order (cheapest first)')}
++              {' '}
 +            </span>
-+            {selected.length ? (
++            {orderedSelected.length ? (
 +              <span className='inline-flex flex-wrap items-center gap-1 align-middle'>
-+                {selected.map((s, i) => (
-+                  <span key={s.value} className='inline-flex items-center gap-1'>
-+                    {i > 0 ? (
-+                      <ChevronRight className='text-muted-foreground size-3' />
-+                    ) : null}
-+                    <span className='bg-muted rounded px-1.5 py-0.5 font-medium'>
-+                      {s.label} {s.ratioNum ?? '-'}x
++                {orderedSelected.map((s, i) => {
++                  const m = metrics[s.value]
++                  const tail =
++                    strategy === 'score'
++                      ? `${m?.score ?? '—'}${t('pts')}`
++                      : strategy === 'cache'
++                        ? `${m?.cacheRate ?? '—'}%`
++                        : strategy === 'price'
++                          ? `${m?.rawRatio ?? s.ratioNum ?? '—'}x`
++                          : `${s.ratioNum ?? '—'}x`
++                  return (
++                    <span
++                      key={s.value}
++                      className='inline-flex items-center gap-1'
++                    >
++                      {i > 0 ? (
++                        <ChevronRight className='text-muted-foreground size-3' />
++                      ) : null}
++                      <span className='bg-muted rounded px-1.5 py-0.5 font-medium'>
++                        {s.label} {tail}
++                      </span>
 +                    </span>
-+                  </span>
-+                ))}
++                  )
++                })}
 +              </span>
 +            ) : (
-+              <span className='text-amber-600'>
-+                {t('Pick at least one group')}
++              <span className='text-muted-foreground'>
++                {value.mode === 'inherit'
++                  ? t('All authorized groups (ordered by the strategy above)')
++                  : t('Pick at least one group')}
 +              </span>
 +            )}
 +          </div>
 +
++          <div className='text-muted-foreground text-[10.5px] leading-relaxed'>
++            {t(
++              'Choose a single group, or set a routing strategy for several candidate groups.'
++            )}
++          </div>
++
++          {/* ===== 智能分组自动切换 ===== */}
++          <div className='rounded-lg border'>
++            <div className='flex items-center justify-between gap-3 border-b px-3 py-2'>
++              <div className='flex items-start gap-2'>
++                <Gauge className='text-muted-foreground mt-0.5 size-3.5 shrink-0' />
++                <div>
++                  <div className='text-xs font-semibold'>
++                    {t('Smart group auto-switch')}
++                  </div>
++                  <div className='text-muted-foreground text-[10.5px] leading-relaxed'>
++                    {t(
++                      'Consecutive upstream failures are counted per group. When any enabled condition is met, the next request re-selects a group.'
++                    )}
++                  </div>
++                </div>
++              </div>
++              <Switch
++                checked={rule.enabled}
++                disabled={disabled}
++                onCheckedChange={(v) =>
++                  patchRule({ enabled: v })
++                }
++              />
++            </div>
++
++            <div className='flex flex-col gap-2 px-3 py-2'>
++              <Row label={t('Consecutive upstream failure threshold')}>
++                <Input
++                  value={String(rule.degrade_threshold ?? 10)}
++                  disabled={disabled}
++                  inputMode='numeric'
++                  className='h-7 w-16 text-xs text-right'
++                  onChange={(e) =>
++                    patchRule({
++                      degrade_threshold: Math.max(1, Number(e.target.value) || 1),
++                    })
++                  }
++                />
++              </Row>
++
++              <Row label={t('Group selection order')}>
++                <MiniSelect
++                  value={strategy}
++                  disabled={disabled}
++                  onChange={(v) =>
++                    onChange({
++                      ...value,
++                      strategy: v as GroupStrategyValue['strategy'],
++                    })
++                  }
++                  className='w-28'
++                >
++                  {STRATEGY_OPTIONS.map((o) => (
++                    <option key={o.value} value={o.value}>
++                      {t(o.labelKey)}
++                    </option>
++                  ))}
++                </MiniSelect>
++              </Row>
++
++              <Row label={t('Score statistics window')}>
++                <MiniSelect
++                  value={rule.score_window ?? '1h'}
++                  disabled={disabled}
++                  onChange={(v) =>
++                    patchRule({
++                      score_window: v as AutoSwitchRuleValue['score_window'],
++                    })
++                  }
++                  className='w-20'
++                >
++                  {['1h', '6h', '12h', '24h'].map((w) => (
++                    <option key={w} value={w}>
++                      {w}
++                    </option>
++                  ))}
++                </MiniSelect>
++              </Row>
++
++              <button
++                type='button'
++                disabled={disabled}
++                onClick={() =>
++                  onChange({
++                    ...value,
++                    strategy: 'score',
++                    autoSwitch: {
++                      ...rule,
++                      weights: { ...DEFAULT_AUTO_SWITCH_WEIGHTS },
++                    },
++                  })
++                }
++                className='w-full rounded-md border px-2 py-1 text-[11px] font-medium hover:bg-muted/50'
++              >
++                {t('Apply group status page ordering')}
++              </button>
++
++              {/* 权重 */}
++              <div className='flex flex-col gap-1.5 rounded-md border px-2 py-1.5'>
++                <Row label={t('Availability weight (%)')}>
++                  <Input
++                    value={String(weights.uptime)}
++                    disabled={disabled}
++                    inputMode='numeric'
++                    className='h-6 w-14 text-right text-xs'
++                    onChange={(e) => patchWeights('uptime', e.target.value)}
++                  />
++                </Row>
++                <Row label={t('First token weight (%)')}>
++                  <Input
++                    value={String(weights.ft)}
++                    disabled={disabled}
++                    inputMode='numeric'
++                    className='h-6 w-14 text-right text-xs'
++                    onChange={(e) => patchWeights('ft', e.target.value)}
++                  />
++                </Row>
++                <Row label={t('Probe score weight (%)')}>
++                  <Input
++                    value={String(weights.probe)}
++                    disabled={disabled}
++                    inputMode='numeric'
++                    className='h-6 w-14 text-right text-xs'
++                    onChange={(e) => patchWeights('probe', e.target.value)}
++                  />
++                </Row>
++                <Row label={t('Cache rate weight (%)')}>
++                  <Input
++                    value={String(weights.cache)}
++                    disabled={disabled}
++                    inputMode='numeric'
++                    className='h-6 w-14 text-right text-xs'
++                    onChange={(e) => patchWeights('cache', e.target.value)}
++                  />
++                </Row>
++                <Row label={t('User ratio weight (%)')}>
++                  <Input
++                    value={String(weights.ratio)}
++                    disabled={disabled}
++                    inputMode='numeric'
++                    className='h-6 w-14 text-right text-xs'
++                    onChange={(e) => patchWeights('ratio', e.target.value)}
++                  />
++                </Row>
++                <div
++                  className={cn(
++                    'text-[10px] leading-relaxed',
++                    weightSum === 100
++                      ? 'text-muted-foreground'
++                      : 'text-amber-600 dark:text-amber-400'
++                  )}
++                >
++                  {t(
++                    'Weights should add up to 100%. Ratio is normalized within the current candidates.'
++                  )}{' '}
++                  ({weightSum}%)
++                </div>
++                <button
++                  type='button'
++                  disabled={disabled}
++                  onClick={() =>
++                    patchRule({ weights: { ...DEFAULT_AUTO_SWITCH_WEIGHTS } })
++                  }
++                  className='self-start text-[10.5px] font-medium text-primary hover:underline'
++                >
++                  {t('Restore default weights')}
++                </button>
++              </div>
++
++              <Row label={t('Statistics window')}>
++                <MiniSelect
++                  value={rule.window}
++                  disabled={disabled}
++                  onChange={(v) =>
++                    patchRule({ window: v as AutoSwitchRuleValue['window'] })
++                  }
++                  className='w-28'
++                >
++                  <option value='count'>{t('By request count')}</option>
++                  <option value='time'>{t('By time')}</option>
++                </MiniSelect>
++              </Row>
++
++              {rule.window === 'count' ? (
++                <Row label={t('Recent valid requests')}>
++                  <Input
++                    value={String(rule.count)}
++                    disabled={disabled}
++                    inputMode='numeric'
++                    className='h-7 w-16 text-xs text-right'
++                    onChange={(e) =>
++                      patchRule({ count: Math.max(1, Number(e.target.value) || 1) })
++                    }
++                  />
++                </Row>
++              ) : (
++                <Row label={t('Last N minutes')}>
++                  <Input
++                    value={String(rule.minutes)}
++                    disabled={disabled}
++                    inputMode='numeric'
++                    className='h-7 w-16 text-xs text-right'
++                    onChange={(e) =>
++                      patchRule({
++                        minutes: Math.max(1, Number(e.target.value) || 1),
++                      })
++                    }
++                  />
++                </Row>
++              )}
++
++              <Row label={t('Evaluate every N requests')}>
++                <Input
++                  value={String(rule.eval_every ?? 1)}
++                  disabled={disabled}
++                  inputMode='numeric'
++                  className='h-7 w-16 text-xs text-right'
++                  onChange={(e) =>
++                    patchRule({
++                      eval_every: Math.max(1, Number(e.target.value) || 1),
++                    })
++                  }
++                />
++              </Row>
++
++              {/* 三项阈值（可勾选启用） */}
++              <div className='flex flex-col gap-2 border-t pt-2'>
++                <div className='flex items-center justify-between gap-2'>
++                  <label className='flex min-w-0 items-center gap-1.5 text-[11px]'>
++                    <input
++                      type='checkbox'
++                      checked={checks.includes('ft')}
++                      disabled={disabled}
++                      onChange={() => toggleCheck('ft')}
++                      className='accent-primary size-3.5'
++                    />
++                    <span className='truncate'>{t('First token average delay')}</span>
++                  </label>
++                  <div className='flex shrink-0 items-center gap-1'>
++                    <span className='text-muted-foreground text-[10px]'>
++                      {t('exceeds (seconds)')}
++                    </span>
++                    <Input
++                      value={String(Math.round(rule.ft_ms / 100) / 10)}
++                      disabled={disabled || !checks.includes('ft')}
++                      inputMode='decimal'
++                      className='h-6 w-14 text-right text-xs'
++                      onChange={(e) =>
++                        patchRule({
++                          ft_ms: Math.round((Number(e.target.value) || 0) * 1000),
++                        })
++                      }
++                    />
++                  </div>
++                </div>
++
++                <div className='flex items-center justify-between gap-2'>
++                  <label className='flex min-w-0 items-center gap-1.5 text-[11px]'>
++                    <input
++                      type='checkbox'
++                      checked={checks.includes('score')}
++                      disabled={disabled}
++                      onChange={() => toggleCheck('score')}
++                      className='accent-primary size-3.5'
++                    />
++                    <span className='truncate'>{t('Recent probe score')}</span>
++                  </label>
++                  <div className='flex shrink-0 items-center gap-1'>
++                    <span className='text-muted-foreground text-[10px]'>
++                      {t('below (points)')}
++                    </span>
++                    <Input
++                      value={String(rule.min_score)}
++                      disabled={disabled || !checks.includes('score')}
++                      inputMode='numeric'
++                      className='h-6 w-14 text-right text-xs'
++                      onChange={(e) =>
++                        patchRule({ min_score: Number(e.target.value) || 0 })
++                      }
++                    />
++                  </div>
++                </div>
++
++                <div className='flex items-center justify-between gap-2'>
++                  <label className='flex min-w-0 items-center gap-1.5 text-[11px]'>
++                    <input
++                      type='checkbox'
++                      checked={checks.includes('cache')}
++                      disabled={disabled}
++                      onChange={() => toggleCheck('cache')}
++                      className='accent-primary size-3.5'
++                    />
++                    <span className='truncate'>{t('Raw cache rate')}</span>
++                  </label>
++                  <div className='flex shrink-0 items-center gap-1'>
++                    <span className='text-muted-foreground text-[10px]'>
++                      {t('below (%)')}
++                    </span>
++                    <Input
++                      value={String(rule.min_cache)}
++                      disabled={disabled || !checks.includes('cache')}
++                      inputMode='numeric'
++                      className='h-6 w-14 text-right text-xs'
++                      onChange={(e) =>
++                        patchRule({ min_cache: Number(e.target.value) || 0 })
++                      }
++                    />
++                  </div>
++                </div>
++              </div>
++
++              <Row label={t('Switch cooldown (minutes)')}>
++                <Input
++                  value={String(rule.cooldown_min ?? 5)}
++                  disabled={disabled}
++                  inputMode='numeric'
++                  className='h-7 w-16 text-xs text-right'
++                  onChange={(e) =>
++                    patchRule({ cooldown_min: Math.max(0, Number(e.target.value) || 0) })
++                  }
++                />
++              </Row>
++
++              <div className='text-muted-foreground text-[10px] leading-relaxed'>
++                {t(
++                  'Judged by window average. Only affects this API key; groups without enough samples are kept.'
++                )}
++              </div>
++            </div>
++          </div>
++
++          {/* 自动兜底（保留原有能力） */}
 +          <label className='flex items-center justify-between gap-3 rounded-lg border px-3 py-2'>
 +            <div className='flex items-start gap-2'>
 +              <ShieldAlert className='text-muted-foreground mt-0.5 size-3.5 shrink-0' />
@@ -2587,86 +4935,264 @@ index 0000000..44d144c
 +    </div>
 +  )
 +}
+diff --git a/web/src/features/keys/index.tsx b/web/src/features/keys/index.tsx
+index 4e2ddbe..f02a085 100644
+--- a/web/src/features/keys/index.tsx
++++ b/web/src/features/keys/index.tsx
+@@ -17,14 +17,43 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
+ For commercial licensing, please contact support@quantumnous.com
+ */
+ import { useTranslation } from 'react-i18next'
++import { Copy } from 'lucide-react'
++import { toast } from 'sonner'
+ 
+ import { SectionPageLayout } from '@/components/layout'
++import { Badge } from '@/components/ui/badge'
++import { Button } from '@/components/ui/button'
+ 
+ import { ApiKeysDialogs } from './components/api-keys-dialogs'
+ import { ApiKeysPrimaryButtons } from './components/api-keys-primary-buttons'
+ import { ApiKeysProvider } from './components/api-keys-provider'
+ import { ApiKeysTable } from './components/api-keys-table'
+ 
++// API 请求入口条：Base URL + 线路（对齐分组广场的「使用此分组 → 立刻接入」链路）
++function ApiEndpointBar() {
++  const { t } = useTranslation()
++  const base = `${window.location.origin}/v1`
++  const copy = () => {
++    void navigator.clipboard.writeText(base).then(() => toast.success(t('Copied')))
++  }
++  return (
++    <div className='bg-card mb-3 flex flex-wrap items-center gap-2.5 rounded-xl border px-3.5 py-2.5'>
++      <span className='text-xs font-semibold'>API 请求入口</span>
++      <code className='bg-muted rounded-md px-2 py-1 font-mono text-[11px]'>{base}</code>
++      <Button variant='outline' size='sm' className='h-7 px-2 text-xs' onClick={copy}>
++        <Copy className='size-3' />
++        复制
++      </Button>
++      <Badge variant='outline' className='text-[10px]'>
++        默认线路 ×1.000
++      </Badge>
++      <span className='text-muted-foreground ml-auto text-[11px]'>
++        兼容 OpenAI SDK：Base URL 填上面地址，Key 填下方生成的 sk-…
++      </span>
++    </div>
++  )
++}
++
+ export function ApiKeys() {
+   const { t } = useTranslation()
+   return (
+@@ -35,6 +64,7 @@ export function ApiKeys() {
+           <ApiKeysPrimaryButtons />
+         </SectionPageLayout.Actions>
+         <SectionPageLayout.Content>
++          <ApiEndpointBar />
+           <ApiKeysTable />
+         </SectionPageLayout.Content>
+       </SectionPageLayout>
 diff --git a/web/src/features/keys/lib/api-key-form.ts b/web/src/features/keys/lib/api-key-form.ts
-index 9c71df7..797e278 100644
+index 9c71df7..127adfd 100644
 --- a/web/src/features/keys/lib/api-key-form.ts
 +++ b/web/src/features/keys/lib/api-key-form.ts
-@@ -44,6 +44,8 @@ export function getApiKeyFormSchema(t: TFunction, maxAutoGroups = 5) {
+@@ -44,6 +44,34 @@ export function getApiKeyFormSchema(t: TFunction, maxAutoGroups = 5) {
        group: z.string().optional(),
        auto_groups_mode: z.enum(['inherit', 'custom']),
        auto_groups: z.array(z.string()),
 +      auto_fallback: z.boolean(),
-+      auto_group_strategy: z.enum(['ratio', 'price', 'cache']),
++      auto_group_strategy: z.enum(['ratio', 'price', 'cache', 'score']),
++      // 质量自动切换规则（滑动窗口首字/评分/缓存阈值 + 降级/评估/冷却/权重）
++      auto_switch_rule: z
++        .object({
++          enabled: z.boolean(),
++          window: z.enum(['count', 'time']),
++          count: z.number(),
++          minutes: z.number(),
++          ft_ms: z.number(),
++          min_score: z.number(),
++          min_cache: z.number(),
++          checks: z.array(z.string()).optional(),
++          degrade_threshold: z.number().optional(),
++          eval_every: z.number().optional(),
++          cooldown_min: z.number().optional(),
++          score_window: z.enum(['1h', '6h', '12h', '24h']).optional(),
++          weights: z
++            .object({
++              uptime: z.number(),
++              ft: z.number(),
++              probe: z.number(),
++              cache: z.number(),
++              ratio: z.number(),
++            })
++            .optional(),
++        })
++        .optional(),
        cross_group_retry: z.boolean().optional(),
        tokenCount: z.number().min(1).optional(),
      })
-@@ -115,6 +117,8 @@ export const API_KEY_FORM_DEFAULT_VALUES: ApiKeyFormValues = {
+@@ -104,6 +132,31 @@ export type ApiKeyFormValues = z.infer<ReturnType<typeof getApiKeyFormSchema>>
+ // Form Defaults
+ // ============================================================================
+ 
++// 质量自动切换默认规则：滑动 10 次，首字 >10s / 评分 <80 / 缓存 <70% 时切换
++export const DEFAULT_AUTO_SWITCH_WEIGHTS = {
++  uptime: 40,
++  ft: 30,
++  probe: 20,
++  cache: 10,
++  ratio: 0,
++}
++
++export const DEFAULT_AUTO_SWITCH_RULE = {
++  enabled: true,
++  window: 'count' as const,
++  count: 10,
++  minutes: 30,
++  ft_ms: 10000,
++  min_score: 80,
++  min_cache: 70,
++  checks: ['ft', 'score', 'cache'] as string[],
++  degrade_threshold: 10,
++  eval_every: 1,
++  cooldown_min: 5,
++  score_window: '1h' as const,
++  weights: { ...DEFAULT_AUTO_SWITCH_WEIGHTS },
++}
++
+ export const API_KEY_FORM_DEFAULT_VALUES: ApiKeyFormValues = {
+   name: '',
+   remain_quota_dollars: 10,
+@@ -115,6 +168,9 @@ export const API_KEY_FORM_DEFAULT_VALUES: ApiKeyFormValues = {
    group: DEFAULT_GROUP,
    auto_groups_mode: 'inherit',
    auto_groups: [],
 +  auto_fallback: true,
 +  auto_group_strategy: 'ratio',
++  auto_switch_rule: { ...DEFAULT_AUTO_SWITCH_RULE },
    cross_group_retry: true,
    tokenCount: 1,
  }
-@@ -127,6 +131,8 @@ export function getApiKeyFormDefaultValues(
+@@ -127,6 +183,9 @@ export function getApiKeyFormDefaultValues(
      group: defaultUseAutoGroup ? 'auto' : DEFAULT_GROUP,
      auto_groups_mode: 'inherit',
      auto_groups: [],
 +    auto_fallback: true,
-+    auto_group_strategy: 'ratio',
++    auto_group_strategy: 'score', // 默认按状态评分选"最好的分组"
++    auto_switch_rule: { ...DEFAULT_AUTO_SWITCH_RULE },
      cross_group_retry: defaultUseAutoGroup,
    }
  }
-@@ -159,6 +165,9 @@ export function transformFormDataToPayload(
+@@ -159,6 +218,13 @@ export function transformFormDataToPayload(
        data.group === 'auto' && data.auto_groups_mode === 'custom'
          ? data.auto_groups
          : [],
 +    auto_fallback: data.group === 'auto' ? !!data.auto_fallback : false,
 +    auto_group_strategy:
 +      data.group === 'auto' ? (data.auto_group_strategy ?? 'ratio') : 'ratio',
++    auto_switch_rule:
++      data.group === 'auto'
++        ? JSON.stringify(data.auto_switch_rule ?? DEFAULT_AUTO_SWITCH_RULE)
++        : '',
      cross_group_retry: data.group === 'auto' ? !!data.cross_group_retry : false,
    }
  }
-@@ -194,6 +203,12 @@ export function transformApiKeyToFormDefaults(
+@@ -194,6 +260,16 @@ export function transformApiKeyToFormDefaults(
      group: apiKey.group || DEFAULT_GROUP,
      auto_groups_mode: autoGroupsMode,
      auto_groups: autoGroups,
 +    auto_fallback: apiKey.auto_fallback ?? true,
 +    auto_group_strategy:
 +      apiKey.auto_group_strategy === 'price' ||
-+      apiKey.auto_group_strategy === 'cache'
++      apiKey.auto_group_strategy === 'cache' ||
++      apiKey.auto_group_strategy === 'score'
 +        ? apiKey.auto_group_strategy
 +        : 'ratio',
++    auto_switch_rule: apiKey.auto_switch_rule
++      ? { ...DEFAULT_AUTO_SWITCH_RULE, ...apiKey.auto_switch_rule }
++      : { ...DEFAULT_AUTO_SWITCH_RULE },
      cross_group_retry: !!apiKey.cross_group_retry,
      tokenCount: 1,
    }
+diff --git a/web/src/features/keys/lib/index.ts b/web/src/features/keys/lib/index.ts
+index 4f904ac..d5122e0 100644
+--- a/web/src/features/keys/lib/index.ts
++++ b/web/src/features/keys/lib/index.ts
+@@ -23,6 +23,8 @@ export {
+   getApiKeyFormSchema,
+   type ApiKeyFormValues,
+   API_KEY_FORM_DEFAULT_VALUES,
++  DEFAULT_AUTO_SWITCH_RULE,
++  DEFAULT_AUTO_SWITCH_WEIGHTS,
+   getApiKeyFormDefaultValues,
+   transformFormDataToPayload,
+   transformApiKeyToFormDefaults,
 diff --git a/web/src/features/keys/types.ts b/web/src/features/keys/types.ts
-index 964b65c..3f0719b 100644
+index 964b65c..93c456f 100644
 --- a/web/src/features/keys/types.ts
 +++ b/web/src/features/keys/types.ts
-@@ -35,6 +35,15 @@ export const apiKeySchema = z.object({
+@@ -35,6 +35,54 @@ export const apiKeySchema = z.object({
    accessed_time: z.number(),
    group: z.string().nullish().default(''),
    auto_groups: z.array(z.string()).nullish().default(null),
 +  // 自动降级状态：被连续上游故障降级的分组，以及各组当前连续失败次数
 +  auto_fallback: z.boolean().optional().default(true),
-+  // 智能分组候选链排序策略：ratio 倍率升序 / price 分组倍率升序 / cache 缓存率降序
++  // 智能分组候选链排序策略：ratio 倍率 / price 分组倍率 / cache 缓存率 / score 状态评分
 +  auto_group_strategy: z
-+    .enum(['ratio', 'price', 'cache'])
++    .enum(['ratio', 'price', 'cache', 'score'])
 +    .optional()
 +    .default('ratio'),
++  // 质量自动切换规则（后端存 JSON 字符串，这里预处理成对象）
++  auto_switch_rule: z.preprocess(
++    (v) => {
++      if (typeof v === 'string') {
++        if (!v) return undefined
++        try {
++          return JSON.parse(v)
++        } catch {
++          return undefined
++        }
++      }
++      return v
++    },
++    z
++      .object({
++        enabled: z.boolean(),
++        window: z.enum(['count', 'time']),
++        count: z.number(),
++        minutes: z.number(),
++        ft_ms: z.number(),
++        min_score: z.number(),
++        min_cache: z.number(),
++        checks: z.array(z.string()).optional(),
++        degrade_threshold: z.number().optional(),
++        eval_every: z.number().optional(),
++        cooldown_min: z.number().optional(),
++        score_window: z.enum(['1h', '6h', '12h', '24h']).optional(),
++        weights: z
++          .object({
++            uptime: z.number(),
++            ft: z.number(),
++            probe: z.number(),
++            cache: z.number(),
++            ratio: z.number(),
++          })
++          .optional(),
++      })
++      .optional()
++  ),
 +  degraded_groups: z.array(z.string()).nullish().default(null),
 +  group_fail_counts: z.record(z.string(), z.number()).nullish().default(null),
    cross_group_retry: z
      .preprocess((v) => {
        if (v === 1) return true
-@@ -95,6 +104,8 @@ export interface ApiKeyFormData {
+@@ -95,6 +143,10 @@ export interface ApiKeyFormData {
    allow_user_quota_query: boolean
    group: string
    auto_groups: string[]
 +  auto_fallback: boolean
 +  auto_group_strategy: string
++  /** 质量自动切换规则（JSON 字符串，交给后端 model.Token.AutoSwitchRule） */
++  auto_switch_rule: string
    cross_group_retry: boolean
  }
  
@@ -3581,17 +6107,17 @@ index 0000000..83a8275
 +  )
 +}
 diff --git a/web/src/hooks/use-sidebar-data.ts b/web/src/hooks/use-sidebar-data.ts
-index d536b1b..857a90b 100644
+index d536b1b..413c987 100644
 --- a/web/src/hooks/use-sidebar-data.ts
 +++ b/web/src/hooks/use-sidebar-data.ts
-@@ -23,6 +23,7 @@ import {
-   CreditCard,
-   FileText,
-   FlaskConical,
-+  HeartPulse,
-   Key,
-   LayoutDashboard,
-   ListTodo,
+@@ -32,6 +32,7 @@ import {
+   ServerCog,
+   Settings,
+   ShieldCheck,
++  Store,
+   Ticket,
+   User,
+   Users,
 @@ -108,6 +109,22 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
            },
          ],
@@ -3601,9 +6127,9 @@ index d536b1b..857a90b 100644
 +        title: t('Gateway Monitoring'),
 +        items: [
 +          {
-+            title: t('Channel Status'),
-+            url: '/gateway-status',
-+            icon: HeartPulse,
++            title: t('Group Plaza'),
++            url: '/group-plaza',
++            icon: Store,
 +          },
 +          {
 +            title: t('Protocol Probe'),
@@ -3616,7 +6142,7 @@ index d536b1b..857a90b 100644
          id: 'personal',
          title: t('Personal'),
 diff --git a/web/src/i18n/locales/en.json b/web/src/i18n/locales/en.json
-index bda09fb..58835c7 100644
+index bda09fb..54c5449 100644
 --- a/web/src/i18n/locales/en.json
 +++ b/web/src/i18n/locales/en.json
 @@ -2982,7 +2982,7 @@
@@ -3628,7 +6154,7 @@ index bda09fb..58835c7 100644
      "For a stronger password": "For a stronger password",
      "For advanced custom channels this applies only to /v1/responses routes without protocol conversion.": "For advanced custom channels this applies only to /v1/responses routes without protocol conversion.",
      "For channels added after May 10, 2025, no need to remove \".\" from model names during deployment": "For channels added after May 10, 2025, no need to remove \".\" from model names during deployment",
-@@ -7818,6 +7818,36 @@
+@@ -7818,6 +7818,90 @@
      "Zhipu V4": "Zhipu V4",
      "Zoom": "Zoom",
      "Plugin routes": "Plugin routes",
@@ -3663,11 +6189,65 @@ index bda09fb..58835c7 100644
 +    "When every selected group is degraded, allow other available groups.": "When every selected group is degraded, allow other available groups.",
 +    "Pick one group, or several: traffic always starts from the cheapest one and fails over automatically.": "Pick one group, or several: traffic always starts from the cheapest one and fails over automatically.",
 +    "Auto groups": "Auto groups",
-+    "Traffic goes to the cheapest group first; after 10 consecutive upstream failures it moves to the next one.": "Traffic goes to the cheapest group first; after 10 consecutive upstream failures it moves to the next one."
++    "Traffic goes to the cheapest group first; after 10 consecutive upstream failures it moves to the next one.": "Traffic goes to the cheapest group first; after 10 consecutive upstream failures it moves to the next one.",
++    "Group Plaza": "Group Plaza",
++    "Quality auto-switch": "Quality auto-switch",
++    "Skip a group when its recent requests fall below the thresholds, and switch to the healthiest one.": "Skip a group when its recent requests fall below the thresholds, and switch to the healthiest one.",
++    "Window": "Window",
++    "Last N requests": "Last N requests",
++    "Last N minutes": "Last N minutes",
++    "requests": "requests",
++    "First token ≥ (s)": "First token ≥ (s)",
++    "Score below": "Score below",
++    "Cache below (%)": "Cache below (%)",
++    "Judged by window average. Only affects this API key; groups without enough samples are kept.": "Judged by window average. Only affects this API key; groups without enough samples are kept.",
++    "By status score": "By status score",
++    "Availability 0.4 + first token 0.3 + probe 0.2 + cache 0.1": "Availability 0.4 + first token 0.3 + probe 0.2 + cache 0.1",
++    "Traffic order (status score first)": "Traffic order (highest status score first)",
++    "Traffic order (group ratio first)": "Traffic order (lowest group ratio first)",
++    "pts": "pts",
++    "Pick one group, or several: traffic starts from the group with the highest status score and fails over automatically.": "Pick one group, or several: traffic starts from the group with the highest status score and fails over automatically.",
++    "Pick one group, or several: traffic starts from the group with the highest cache hit rate and fails over automatically.": "Pick one group, or several: traffic starts from the group with the highest cache hit rate and fails over automatically.",
++    "Pick one group, or several: traffic starts from the group with the lowest group ratio and fails over automatically.": "Pick one group, or several: traffic starts from the group with the lowest group ratio and fails over automatically.",
++    "Comprehensive score": "Comprehensive score",
++    "Select all and follow available groups": "Select all and follow available groups",
++    "Following all authorized groups, including ones added later. Tick a group below to switch to manual selection.": "Following all authorized groups, including ones added later. Tick a group below to switch to manual selection.",
++    "Manual selection. Click the button above to follow all authorized groups again.": "Manual selection. Click the button above to follow all authorized groups again.",
++    "No groups match the current filter": "No groups match the current filter",
++    "Candidate groups:": "Candidate groups:",
++    "All authorized groups": "All authorized groups",
++    "All authorized groups (ordered by the strategy above)": "All authorized groups (ordered by the strategy above)",
++    "Choose a single group, or set a routing strategy for several candidate groups.": "Choose a single group, or set a routing strategy for several candidate groups.",
++    "Smart group auto-switch": "Smart group auto-switch",
++    "Consecutive upstream failures are counted per group. When any enabled condition is met, the next request re-selects a group.": "Consecutive upstream failures are counted per group. When any enabled condition is met, the next request re-selects a group.",
++    "Consecutive upstream failure threshold": "Consecutive upstream failure threshold",
++    "Group selection order": "Group selection order",
++    "Score statistics window": "Score statistics window",
++    "Apply group status page ordering": "Apply group status page ordering",
++    "Availability weight (%)": "Availability weight (%)",
++    "First token weight (%)": "First token weight (%)",
++    "Probe score weight (%)": "Probe score weight (%)",
++    "Cache rate weight (%)": "Cache rate weight (%)",
++    "User ratio weight (%)": "User ratio weight (%)",
++    "Weights should add up to 100%. Ratio is normalized within the current candidates.": "Weights should add up to 100%. Ratio is normalized within the current candidates.",
++    "Restore default weights": "Restore default weights",
++    "Statistics window": "Statistics window",
++    "By request count": "By request count",
++    "By time": "By time",
++    "Recent valid requests": "Recent valid requests",
++    "Evaluate every N requests": "Evaluate every N requests",
++    "First token average delay": "First token average delay",
++    "exceeds (seconds)": "exceeds (seconds)",
++    "Recent probe score": "Recent probe score",
++    "below (points)": "below (points)",
++    "Raw cache rate": "Raw cache rate",
++    "below (%)": "below (%)",
++    "Switch cooldown (minutes)": "Switch cooldown (minutes)",
++    "Filter only, not saved to the key": "Filter only, not saved to the key"
    }
  }
 diff --git a/web/src/i18n/locales/zh.json b/web/src/i18n/locales/zh.json
-index 52369e3..5440e71 100644
+index 52369e3..e921eed 100644
 --- a/web/src/i18n/locales/zh.json
 +++ b/web/src/i18n/locales/zh.json
 @@ -2982,7 +2982,7 @@
@@ -3688,7 +6268,7 @@ index 52369e3..5440e71 100644
      "Pick at least one model": "至少选择一个模型",
      "Pick models and derive the other side with a rule to create request-to-upstream mappings.": "选择模型并用规则派生另一侧名称，生成「请求模型 → 上游模型」映射。",
      "Pick or create both a store and a product before saving.": "保存前请同时选择或创建店铺和产品。",
-@@ -7818,6 +7818,36 @@
+@@ -7818,6 +7818,90 @@
      "Zhipu V4": "智谱 V4",
      "Zoom": "缩放",
      "Plugin routes": "插件路由",
@@ -3723,18 +6303,73 @@ index 52369e3..5440e71 100644
 +    "When every selected group is degraded, allow other available groups.": "所选分组全部降级时，允许回落到其它可用分组。",
 +    "Pick one group, or several: traffic always starts from the cheapest one and fails over automatically.": "可选一个分组，也可多选：流量固定从最便宜的开始，失败后自动切换。",
 +    "Auto groups": "候选分组",
-+    "Traffic goes to the cheapest group first; after 10 consecutive upstream failures it moves to the next one.": "流量优先走倍率最低的分组；连续 10 次上游故障后自动切到下一个。"
++    "Traffic goes to the cheapest group first; after 10 consecutive upstream failures it moves to the next one.": "流量优先走倍率最低的分组；连续 10 次上游故障后自动切到下一个。",
++    "Group Plaza": "分组广场",
++    "Quality auto-switch": "质量自动切换",
++    "Skip a group when its recent requests fall below the thresholds, and switch to the healthiest one.": "最近请求低于阈值时自动跳过该分组，改走状态最好的分组",
++    "Window": "窗口",
++    "Last N requests": "最近 N 次请求",
++    "Last N minutes": "最近 N 分钟",
++    "requests": "次",
++    "First token ≥ (s)": "首字 ≥（秒）",
++    "Score below": "评分低于",
++    "Cache below (%)": "缓存低于（%）",
++    "Judged by window average. Only affects this API key; groups without enough samples are kept.": "按窗口平均值判定；仅影响当前密钥，样本不足的分组不会被跳过",
++    "By status score": "按状态评分",
++    "Availability 0.4 + first token 0.3 + probe 0.2 + cache 0.1": "可用性0.4 + 首字0.3 + 19针0.2 + 缓存0.1",
++    "Traffic order (status score first)": "流量顺序（状态评分最高优先）",
++    "Traffic order (group ratio first)": "流量顺序（分组倍率最低优先）",
++    "pts": "分",
++    "Pick one group, or several: traffic starts from the group with the highest status score and fails over automatically.": "可选一个分组，也可多选：流量固定从状态评分最高的分组开始，失败后自动切换。",
++    "Pick one group, or several: traffic starts from the group with the highest cache hit rate and fails over automatically.": "可选一个分组，也可多选：流量固定从缓存命中率最高的分组开始，失败后自动切换。",
++    "Pick one group, or several: traffic starts from the group with the lowest group ratio and fails over automatically.": "可选一个分组，也可多选：流量固定从分组倍率最低的分组开始，失败后自动切换。",
++    "Comprehensive score": "综合排序",
++    "Select all and follow available groups": "全选并自动跟随可用分组",
++    "Following all authorized groups, including ones added later. Tick a group below to switch to manual selection.": "正在跟随全部授权分组，包括以后新增的分组。勾选下方分组可改为手动指定。",
++    "Manual selection. Click the button above to follow all authorized groups again.": "手动指定中。点击上方按钮可恢复跟随全部授权分组。",
++    "No groups match the current filter": "没有符合当前筛选条件的分组",
++    "Candidate groups:": "候选分组：",
++    "All authorized groups": "全部授权分组",
++    "All authorized groups (ordered by the strategy above)": "全部授权分组（按上方策略排序）",
++    "Choose a single group, or set a routing strategy for several candidate groups.": "选择单一分组，或为多个候选分组设置路由策略。",
++    "Smart group auto-switch": "智能分组自动切换",
++    "Consecutive upstream failures are counted per group. When any enabled condition is met, the next request re-selects a group.": "连续上游故障按分组独立计数。任一启用条件满足后，下次请求重新择组。",
++    "Consecutive upstream failure threshold": "连续上游故障降级次数",
++    "Group selection order": "自动切换选组排序",
++    "Score statistics window": "选组统计窗口",
++    "Apply group status page ordering": "套用分组状态页排序",
++    "Availability weight (%)": "可用率权重（%）",
++    "First token weight (%)": "首字速度权重（%）",
++    "Probe score weight (%)": "探针评分权重（%）",
++    "Cache rate weight (%)": "缓存率权重（%）",
++    "User ratio weight (%)": "用户倍率权重（%）",
++    "Weights should add up to 100%. Ratio is normalized within the current candidates.": "权重需合计 100%。倍率在本次合格候选组中归一化。",
++    "Restore default weights": "恢复默认权重",
++    "Statistics window": "统计窗口",
++    "By request count": "按请求次数",
++    "By time": "按时间",
++    "Recent valid requests": "最近有效请求数",
++    "Evaluate every N requests": "每完成多少次请求评估",
++    "First token average delay": "首字平均延迟",
++    "exceeds (seconds)": "超过多少秒",
++    "Recent probe score": "最近探针评分",
++    "below (points)": "低于多少分",
++    "Raw cache rate": "原始缓存率",
++    "below (%)": "低于百分之多少",
++    "Switch cooldown (minutes)": "切换冷却（分钟）",
++    "Filter only, not saved to the key": "仅筛选候选，不写入令牌"
    }
  }
 diff --git a/web/src/routeTree.gen.ts b/web/src/routeTree.gen.ts
-index fb551c1..264a9ec 100644
+index fb551c1..6a8dd76 100644
 --- a/web/src/routeTree.gen.ts
 +++ b/web/src/routeTree.gen.ts
-@@ -39,10 +39,12 @@ import { Route as AuthenticatedChatChatIdRouteImport } from './routes/_authentic
+@@ -39,10 +39,13 @@ import { Route as AuthenticatedChatChatIdRouteImport } from './routes/_authentic
  import { Route as AuthenticatedDashboardIndexRouteImport } from './routes/_authenticated/dashboard/index'
  import { Route as AuthenticatedDashboardSectionRouteImport } from './routes/_authenticated/dashboard/$section'
  import { Route as AuthenticatedErrorsErrorRouteImport } from './routes/_authenticated/errors/$error'
 +import { Route as AuthenticatedGatewayStatusIndexRouteImport } from './routes/_authenticated/gateway-status/index'
++import { Route as AuthenticatedGroupPlazaIndexRouteImport } from './routes/_authenticated/group-plaza/index'
  import { Route as AuthenticatedKeysIndexRouteImport } from './routes/_authenticated/keys/index'
  import { Route as AuthenticatedModelsIndexRouteImport } from './routes/_authenticated/models/index'
  import { Route as AuthenticatedModelsSectionRouteImport } from './routes/_authenticated/models/$section'
@@ -3743,7 +6378,7 @@ index fb551c1..264a9ec 100644
  import { Route as AuthenticatedProfileIndexRouteImport } from './routes/_authenticated/profile/index'
  import { Route as AuthenticatedRedemptionCodesIndexRouteImport } from './routes/_authenticated/redemption-codes/index'
  import { Route as AuthenticatedRequestProcessingIndexRouteImport } from './routes/_authenticated/request-processing/index'
-@@ -228,6 +230,12 @@ const AuthenticatedErrorsErrorRoute =
+@@ -228,6 +231,18 @@ const AuthenticatedErrorsErrorRoute =
      path: '/errors/$error',
      getParentRoute: () => AuthenticatedRouteRoute,
    } as any)
@@ -3753,10 +6388,16 @@ index fb551c1..264a9ec 100644
 +    path: '/gateway-status/',
 +    getParentRoute: () => AuthenticatedRouteRoute,
 +  } as any)
++const AuthenticatedGroupPlazaIndexRoute =
++  AuthenticatedGroupPlazaIndexRouteImport.update({
++    id: '/group-plaza/',
++    path: '/group-plaza/',
++    getParentRoute: () => AuthenticatedRouteRoute,
++  } as any)
  const AuthenticatedKeysIndexRoute = AuthenticatedKeysIndexRouteImport.update({
    id: '/keys/',
    path: '/keys/',
-@@ -251,6 +259,11 @@ const AuthenticatedPlaygroundIndexRoute =
+@@ -251,6 +266,11 @@ const AuthenticatedPlaygroundIndexRoute =
      path: '/playground/',
      getParentRoute: () => AuthenticatedRouteRoute,
    } as any)
@@ -3768,11 +6409,12 @@ index fb551c1..264a9ec 100644
  const AuthenticatedProfileIndexRoute =
    AuthenticatedProfileIndexRouteImport.update({
      id: '/profile/',
-@@ -468,9 +481,11 @@ export interface FileRoutesByFullPath {
+@@ -468,9 +488,12 @@ export interface FileRoutesByFullPath {
    '/usage-logs/audit': typeof AuthenticatedUsageLogsAuditRoute
    '/channels/': typeof AuthenticatedChannelsIndexRoute
    '/dashboard/': typeof AuthenticatedDashboardIndexRoute
 +  '/gateway-status/': typeof AuthenticatedGatewayStatusIndexRoute
++  '/group-plaza/': typeof AuthenticatedGroupPlazaIndexRoute
    '/keys/': typeof AuthenticatedKeysIndexRoute
    '/models/': typeof AuthenticatedModelsIndexRoute
    '/playground/': typeof AuthenticatedPlaygroundIndexRoute
@@ -3780,11 +6422,12 @@ index fb551c1..264a9ec 100644
    '/profile/': typeof AuthenticatedProfileIndexRoute
    '/redemption-codes/': typeof AuthenticatedRedemptionCodesIndexRoute
    '/request-processing/': typeof AuthenticatedRequestProcessingIndexRoute
-@@ -532,9 +547,11 @@ export interface FileRoutesByTo {
+@@ -532,9 +555,12 @@ export interface FileRoutesByTo {
    '/usage-logs/audit': typeof AuthenticatedUsageLogsAuditRoute
    '/channels': typeof AuthenticatedChannelsIndexRoute
    '/dashboard': typeof AuthenticatedDashboardIndexRoute
 +  '/gateway-status': typeof AuthenticatedGatewayStatusIndexRoute
++  '/group-plaza': typeof AuthenticatedGroupPlazaIndexRoute
    '/keys': typeof AuthenticatedKeysIndexRoute
    '/models': typeof AuthenticatedModelsIndexRoute
    '/playground': typeof AuthenticatedPlaygroundIndexRoute
@@ -3792,11 +6435,12 @@ index fb551c1..264a9ec 100644
    '/profile': typeof AuthenticatedProfileIndexRoute
    '/redemption-codes': typeof AuthenticatedRedemptionCodesIndexRoute
    '/request-processing': typeof AuthenticatedRequestProcessingIndexRoute
-@@ -600,9 +617,11 @@ export interface FileRoutesById {
+@@ -600,9 +626,12 @@ export interface FileRoutesById {
    '/_authenticated/usage-logs/audit': typeof AuthenticatedUsageLogsAuditRoute
    '/_authenticated/channels/': typeof AuthenticatedChannelsIndexRoute
    '/_authenticated/dashboard/': typeof AuthenticatedDashboardIndexRoute
 +  '/_authenticated/gateway-status/': typeof AuthenticatedGatewayStatusIndexRoute
++  '/_authenticated/group-plaza/': typeof AuthenticatedGroupPlazaIndexRoute
    '/_authenticated/keys/': typeof AuthenticatedKeysIndexRoute
    '/_authenticated/models/': typeof AuthenticatedModelsIndexRoute
    '/_authenticated/playground/': typeof AuthenticatedPlaygroundIndexRoute
@@ -3804,11 +6448,12 @@ index fb551c1..264a9ec 100644
    '/_authenticated/profile/': typeof AuthenticatedProfileIndexRoute
    '/_authenticated/redemption-codes/': typeof AuthenticatedRedemptionCodesIndexRoute
    '/_authenticated/request-processing/': typeof AuthenticatedRequestProcessingIndexRoute
-@@ -667,9 +686,11 @@ export interface FileRouteTypes {
+@@ -667,9 +696,12 @@ export interface FileRouteTypes {
      | '/usage-logs/audit'
      | '/channels/'
      | '/dashboard/'
 +    | '/gateway-status/'
++    | '/group-plaza/'
      | '/keys/'
      | '/models/'
      | '/playground/'
@@ -3816,11 +6461,12 @@ index fb551c1..264a9ec 100644
      | '/profile/'
      | '/redemption-codes/'
      | '/request-processing/'
-@@ -731,9 +752,11 @@ export interface FileRouteTypes {
+@@ -731,9 +763,12 @@ export interface FileRouteTypes {
      | '/usage-logs/audit'
      | '/channels'
      | '/dashboard'
 +    | '/gateway-status'
++    | '/group-plaza'
      | '/keys'
      | '/models'
      | '/playground'
@@ -3828,11 +6474,12 @@ index fb551c1..264a9ec 100644
      | '/profile'
      | '/redemption-codes'
      | '/request-processing'
-@@ -798,9 +821,11 @@ export interface FileRouteTypes {
+@@ -798,9 +833,12 @@ export interface FileRouteTypes {
      | '/_authenticated/usage-logs/audit'
      | '/_authenticated/channels/'
      | '/_authenticated/dashboard/'
 +    | '/_authenticated/gateway-status/'
++    | '/_authenticated/group-plaza/'
      | '/_authenticated/keys/'
      | '/_authenticated/models/'
      | '/_authenticated/playground/'
@@ -3840,7 +6487,7 @@ index fb551c1..264a9ec 100644
      | '/_authenticated/profile/'
      | '/_authenticated/redemption-codes/'
      | '/_authenticated/request-processing/'
-@@ -863,7 +888,7 @@ declare module '@tanstack/react-router' {
+@@ -863,7 +901,7 @@ declare module '@tanstack/react-router' {
      '/(auth)': {
        id: '/(auth)'
        path: ''
@@ -3849,7 +6496,7 @@ index fb551c1..264a9ec 100644
        preLoaderRoute: typeof authRouteRouteImport
        parentRoute: typeof rootRouteImport
      }
-@@ -1063,6 +1088,13 @@ declare module '@tanstack/react-router' {
+@@ -1063,6 +1101,20 @@ declare module '@tanstack/react-router' {
        preLoaderRoute: typeof AuthenticatedErrorsErrorRouteImport
        parentRoute: typeof AuthenticatedRouteRoute
      }
@@ -3860,10 +6507,17 @@ index fb551c1..264a9ec 100644
 +      preLoaderRoute: typeof AuthenticatedGatewayStatusIndexRouteImport
 +      parentRoute: typeof AuthenticatedRouteRoute
 +    }
++    '/_authenticated/group-plaza/': {
++      id: '/_authenticated/group-plaza/'
++      path: '/group-plaza'
++      fullPath: '/group-plaza/'
++      preLoaderRoute: typeof AuthenticatedGroupPlazaIndexRouteImport
++      parentRoute: typeof AuthenticatedRouteRoute
++    }
      '/_authenticated/keys/': {
        id: '/_authenticated/keys/'
        path: '/keys'
-@@ -1091,6 +1123,13 @@ declare module '@tanstack/react-router' {
+@@ -1091,6 +1143,13 @@ declare module '@tanstack/react-router' {
        preLoaderRoute: typeof AuthenticatedPlaygroundIndexRouteImport
        parentRoute: typeof AuthenticatedRouteRoute
      }
@@ -3877,11 +6531,12 @@ index fb551c1..264a9ec 100644
      '/_authenticated/profile/': {
        id: '/_authenticated/profile/'
        path: '/profile'
-@@ -1411,9 +1450,11 @@ interface AuthenticatedRouteRouteChildren {
+@@ -1411,9 +1470,12 @@ interface AuthenticatedRouteRouteChildren {
    AuthenticatedUsageLogsAuditRoute: typeof AuthenticatedUsageLogsAuditRoute
    AuthenticatedChannelsIndexRoute: typeof AuthenticatedChannelsIndexRoute
    AuthenticatedDashboardIndexRoute: typeof AuthenticatedDashboardIndexRoute
 +  AuthenticatedGatewayStatusIndexRoute: typeof AuthenticatedGatewayStatusIndexRoute
++  AuthenticatedGroupPlazaIndexRoute: typeof AuthenticatedGroupPlazaIndexRoute
    AuthenticatedKeysIndexRoute: typeof AuthenticatedKeysIndexRoute
    AuthenticatedModelsIndexRoute: typeof AuthenticatedModelsIndexRoute
    AuthenticatedPlaygroundIndexRoute: typeof AuthenticatedPlaygroundIndexRoute
@@ -3889,11 +6544,12 @@ index fb551c1..264a9ec 100644
    AuthenticatedProfileIndexRoute: typeof AuthenticatedProfileIndexRoute
    AuthenticatedRedemptionCodesIndexRoute: typeof AuthenticatedRedemptionCodesIndexRoute
    AuthenticatedRequestProcessingIndexRoute: typeof AuthenticatedRequestProcessingIndexRoute
-@@ -1439,9 +1480,11 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
+@@ -1439,9 +1501,12 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
    AuthenticatedUsageLogsAuditRoute: AuthenticatedUsageLogsAuditRoute,
    AuthenticatedChannelsIndexRoute: AuthenticatedChannelsIndexRoute,
    AuthenticatedDashboardIndexRoute: AuthenticatedDashboardIndexRoute,
 +  AuthenticatedGatewayStatusIndexRoute: AuthenticatedGatewayStatusIndexRoute,
++  AuthenticatedGroupPlazaIndexRoute: AuthenticatedGroupPlazaIndexRoute,
    AuthenticatedKeysIndexRoute: AuthenticatedKeysIndexRoute,
    AuthenticatedModelsIndexRoute: AuthenticatedModelsIndexRoute,
    AuthenticatedPlaygroundIndexRoute: AuthenticatedPlaygroundIndexRoute,
@@ -3903,16 +6559,16 @@ index fb551c1..264a9ec 100644
      AuthenticatedRedemptionCodesIndexRoute,
 diff --git a/web/src/routes/_authenticated/gateway-status/index.tsx b/web/src/routes/_authenticated/gateway-status/index.tsx
 new file mode 100644
-index 0000000..3538c34
+index 0000000..64a0b29
 --- /dev/null
 +++ b/web/src/routes/_authenticated/gateway-status/index.tsx
-@@ -0,0 +1,18 @@
+@@ -0,0 +1,21 @@
 +import { createFileRoute, redirect } from '@tanstack/react-router'
 +
-+import { GatewayStatusPage } from '@/features/gateway-status'
 +import { ROLE } from '@/lib/roles'
 +import { useAuthStore } from '@/stores/auth-store'
 +
++// 「分组状态」已合并进「分组广场」：旧地址重定向，避免书签失效
 +export const Route = createFileRoute('/_authenticated/gateway-status/')({
 +  beforeLoad: () => {
 +    const { auth } = useAuthStore.getState()
@@ -3922,9 +6578,49 @@ index 0000000..3538c34
 +        to: '/403',
 +      })
 +    }
++    throw redirect({
++      to: '/group-plaza',
++    })
 +  },
-+  component: GatewayStatusPage,
++  component: () => null,
 +})
+diff --git a/web/src/routes/_authenticated/group-plaza/index.tsx b/web/src/routes/_authenticated/group-plaza/index.tsx
+new file mode 100644
+index 0000000..f4a56c3
+--- /dev/null
++++ b/web/src/routes/_authenticated/group-plaza/index.tsx
+@@ -0,0 +1,18 @@
++import { createFileRoute, redirect } from '@tanstack/react-router'
++
++import { GroupPlazaPage } from '@/features/group-plaza'
++import { ROLE } from '@/lib/roles'
++import { useAuthStore } from '@/stores/auth-store'
++
++export const Route = createFileRoute('/_authenticated/group-plaza/')({
++  beforeLoad: () => {
++    const { auth } = useAuthStore.getState()
++
++    if (!auth.user || auth.user.role < ROLE.USER) {
++      throw redirect({
++        to: '/403',
++      })
++    }
++  },
++  component: GroupPlazaPage,
++})
+diff --git a/web/src/routes/_authenticated/keys/index.tsx b/web/src/routes/_authenticated/keys/index.tsx
+index 14d885c..28a8283 100644
+--- a/web/src/routes/_authenticated/keys/index.tsx
++++ b/web/src/routes/_authenticated/keys/index.tsx
+@@ -31,6 +31,8 @@ const apiKeySearchSchema = z.object({
+     .catch([]),
+   filter: z.string().optional().catch(''),
+   token: z.string().optional().catch(''),
++  // 分组广场跳转过来时携带的分组名：自动打开创建抽屉并预选该分组
++  group: z.string().optional().catch(''),
+ })
+ 
+ export const Route = createFileRoute('/_authenticated/keys/')({
 diff --git a/web/src/routes/_authenticated/probe/index.tsx b/web/src/routes/_authenticated/probe/index.tsx
 new file mode 100644
 index 0000000..98dd960
