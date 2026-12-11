@@ -1,5 +1,5 @@
 diff --git a/constant/context_key.go b/constant/context_key.go
-index a8c07db..4122c54 100644
+index a8c07db..1bfa4c7 100644
 --- a/constant/context_key.go
 +++ b/constant/context_key.go
 @@ -21,6 +21,10 @@ const (
@@ -13,6 +13,16 @@ index a8c07db..4122c54 100644
  
  	/* channel related keys */
  	ContextKeyChannelId                ContextKey = "channel_id"
+@@ -64,6 +68,9 @@ const (
+ 
+ 	ContextKeyLocalCountTokens ContextKey = "local_count_tokens"
+ 
++	// ContextKeyInterruptedBillingNote 记录流式中断结算的说明（写入消费日志内容）
++	ContextKeyInterruptedBillingNote ContextKey = "interrupted_billing_note"
++
+ 	ContextKeySystemPromptOverride ContextKey = "system_prompt_override"
+ 
+ 	// ContextKeyFileSourcesToCleanup stores file sources that need cleanup when request ends
 diff --git a/controller/gateway_portal.go b/controller/gateway_portal.go
 new file mode 100644
 index 0000000..57525b1
@@ -227,7 +237,7 @@ index 53bcf34..049e44b 100644
  		if model.IsAdmin(token.UserId) {
  			id, err := strconv.Atoi(parts[1])
 diff --git a/model/token.go b/model/token.go
-index 3e5f6b5..36a6410 100644
+index 3e5f6b5..b78b973 100644
 --- a/model/token.go
 +++ b/model/token.go
 @@ -29,6 +29,20 @@ type Token struct {
@@ -251,7 +261,7 @@ index 3e5f6b5..36a6410 100644
  	DeletedAt          gorm.DeletedAt `gorm:"index"`
  	// 允许用此令牌查询所属用户的额度；新建令牌默认开启，已有令牌升级后保持关闭
  	AllowUserQuotaQuery bool   `json:"allow_user_quota_query"`
-@@ -60,6 +74,242 @@ func (token *Token) SetAutoGroups(groups []string) error {
+@@ -60,6 +74,248 @@ func (token *Token) SetAutoGroups(groups []string) error {
  	return nil
  }
  
@@ -295,6 +305,8 @@ index 3e5f6b5..36a6410 100644
 +	CooldownMin int `json:"cooldown_min"`
 +	// ScoreWindow 选组所用评分的时间窗口：1h / 6h / 12h / 24h（默认 1h）
 +	ScoreWindow string `json:"score_window"`
++	// Pick 切换目标依据：local = 候选各自的近 N 次真实请求表现（默认）；score = 分组状态页评分
++	Pick string `json:"pick"`
 +	// Weights 综合评分权重
 +	Weights AutoSwitchWeights `json:"weights"`
 +}
@@ -319,6 +331,7 @@ index 3e5f6b5..36a6410 100644
 +		EvalEvery:        1,
 +		CooldownMin:      5,
 +		ScoreWindow:      "1h",
++		Pick:             "local",
 +		Weights:          DefaultAutoSwitchWeights(),
 +	}
 +}
@@ -415,6 +428,9 @@ index 3e5f6b5..36a6410 100644
 +	default:
 +		r.ScoreWindow = def.ScoreWindow
 +	}
++	if r.Pick != "local" && r.Pick != "score" {
++		r.Pick = def.Pick
++	}
 +	r.Weights = normalizeWeights(r.Weights)
 +	return r
 +}
@@ -494,7 +510,7 @@ index 3e5f6b5..36a6410 100644
  func (token *Token) Clean() {
  	token.Key = ""
  }
-@@ -318,7 +568,7 @@ func (token *Token) Update() (err error) {
+@@ -318,7 +574,7 @@ func (token *Token) Update() (err error) {
  	}
  	return DB.Model(token).Select("name", "status", "expired_time", "remain_quota", "unlimited_quota",
  		"model_limits_enabled", "model_limits", "allow_ips", "group", "cross_group_retry", "auto_groups",
@@ -572,7 +588,7 @@ index a28b255..5ed4cc7 100644
  							selectGroup = g
  							common.SetContextKey(c, constant.ContextKeyAutoGroup, g)
 diff --git a/service/group.go b/service/group.go
-index 2a1a649..93c8e2f 100644
+index 2a1a649..15fd95b 100644
 --- a/service/group.go
 +++ b/service/group.go
 @@ -1,6 +1,8 @@
@@ -605,7 +621,7 @@ index 2a1a649..93c8e2f 100644
  		if !IsUserSelectableGroup(userGroup, group) {
  			continue
  		}
-@@ -65,9 +72,202 @@ func GetUserAutoGroup(userGroup string) []string {
+@@ -65,9 +72,209 @@ func GetUserAutoGroup(userGroup string) []string {
  			continue
  		}
  		seen[group] = struct{}{}
@@ -644,8 +660,7 @@ index 2a1a649..93c8e2f 100644
 +		return strategy
 +	default:
 +		return AutoGroupStrategyRatio
- 	}
--	return autoGroups
++	}
 +}
 +
 +// sortGroupsByRawRatio 按分组原始倍率（GroupRatio，不乘用户分组映射）升序。
@@ -730,7 +745,8 @@ index 2a1a649..93c8e2f 100644
 +	value, ok := common.GetContextKey(c, constant.ContextKeyTokenAutoSwitchRule)
 +	if !ok {
 +		return groups
-+	}
+ 	}
+-	return autoGroups
 +	rule, ok := value.(model.AutoSwitchRule)
 +	if !ok || !rule.Enabled {
 +		return groups
@@ -759,7 +775,14 @@ index 2a1a649..93c8e2f 100644
 +		return groups
 +	}
 +	if len(kept) < len(groups) {
-+		markQualitySwitched(tokenId)
++		// 发生切换：按令牌配置决定目标依据
++		//   local = 候选各自近 N 次真实请求表现（更贴近实际体验）
++		//   score = 分组状态页评分（保持原候选链顺序）
++		if rule.Pick == "local" {
++			sortGroupsByLocalQuality(kept, tokenId, rule)
++		}
++		// 记录切换落点：该分组切换后的首条日志不参与质量统计
++		markQualitySwitched(tokenId, kept[0])
 +	}
 +	return kept
 +}
@@ -810,7 +833,7 @@ index 2a1a649..93c8e2f 100644
  }
  
  // FilterUserTokenAutoGroups applies current permissions before the current
-@@ -97,14 +297,38 @@ func FilterUserTokenAutoGroups(userGroup string, groups []string) []string {
+@@ -97,14 +304,38 @@ func FilterUserTokenAutoGroups(userGroup string, groups []string) []string {
  // global Auto list; a present (even empty) value is an explicit token snapshot.
  func GetRequestAutoGroups(c *gin.Context, userGroup string) []string {
  	value, ok := common.GetContextKey(c, constant.ContextKeyTokenAutoGroups)
@@ -1145,10 +1168,10 @@ index 0000000..78e243f
 +}
 diff --git a/service/group_quality.go b/service/group_quality.go
 new file mode 100644
-index 0000000..19988d9
+index 0000000..0188c49
 --- /dev/null
 +++ b/service/group_quality.go
-@@ -0,0 +1,166 @@
+@@ -0,0 +1,200 @@
 +package service
 +
 +import (
@@ -1194,6 +1217,11 @@ index 0000000..19988d9
 +	        FROM logs
 +	        WHERE type = 2 AND token_id = ? AND "group" = ?`
 +	args := []any{tokenId, group}
++	// 切换后该分组的第一条日志是冷启动样本，排除在外
++	if skipId := switchSkipLogId(tokenId, group); skipId > 0 {
++		sql += ` AND id <> ?`
++		args = append(args, skipId)
++	}
 +	if rule.Window == "time" {
 +		cutoff := time.Now().Add(-time.Duration(rule.Minutes) * time.Minute).Unix()
 +		sql += ` AND created_at >= ?`
@@ -1266,11 +1294,12 @@ index 0000000..19988d9
 +
 +type qualitySwitchState struct {
 +	lastSwitch time.Time
++	lastGroup  string // 最近一次切换落到的分组（该组切换后的首条日志不参与统计）
 +	requests   int64
 +}
 +
 +var (
-+	qualitySwitchMu    sync.Mutex
++	qualitySwitchMu     sync.Mutex
 +	qualitySwitchStates = map[int]*qualitySwitchState{} // key: tokenId
 +)
 +
@@ -1288,8 +1317,8 @@ index 0000000..19988d9
 +	return time.Since(st.lastSwitch) < time.Duration(minutes)*time.Minute
 +}
 +
-+// markQualitySwitched 记录一次切换，开始冷却计时
-+func markQualitySwitched(tokenId int) {
++// markQualitySwitched 记录一次切换（目标分组 + 时间），开始冷却计时
++func markQualitySwitched(tokenId int, group string) {
 +	qualitySwitchMu.Lock()
 +	defer qualitySwitchMu.Unlock()
 +	st, ok := qualitySwitchStates[tokenId]
@@ -1298,6 +1327,34 @@ index 0000000..19988d9
 +		qualitySwitchStates[tokenId] = st
 +	}
 +	st.lastSwitch = time.Now()
++	st.lastGroup = group
++}
++
++// switchSkipLogId 返回「切换后该分组第一条日志」的 id：这条是冷启动样本
++// （连接建立、上下文预热），首字明显偏高，不参与质量统计，避免刚切过去又被切走。
++func switchSkipLogId(tokenId int, group string) int64 {
++	qualitySwitchMu.Lock()
++	st := qualitySwitchStates[tokenId]
++	var since time.Time
++	if st != nil && st.lastGroup == group && !st.lastSwitch.IsZero() {
++		since = st.lastSwitch
++	}
++	qualitySwitchMu.Unlock()
++	if since.IsZero() || model.DB == nil {
++		return 0
++	}
++	var id int64
++	row := model.DB.Raw(
++		`SELECT id FROM logs WHERE type = 2 AND token_id = ? AND "group" = ? AND created_at >= ? ORDER BY id ASC LIMIT 1`,
++		tokenId, group, since.Unix(),
++	).Row()
++	if row == nil {
++		return 0
++	}
++	if err := row.Scan(&id); err != nil {
++		return 0
++	}
++	return id
 +}
 +
 +// qualityShouldEval 每 N 次请求才评估一次
@@ -1317,10 +1374,10 @@ index 0000000..19988d9
 +}
 diff --git a/service/group_score.go b/service/group_score.go
 new file mode 100644
-index 0000000..54c6a65
+index 0000000..f636b65
 --- /dev/null
 +++ b/service/group_score.go
-@@ -0,0 +1,143 @@
+@@ -0,0 +1,198 @@
 +package service
 +
 +import (
@@ -1463,6 +1520,211 @@ index 0000000..54c6a65
 +	}
 +	// 单组判定时倍率无法归一化，按中性 50 分处理；权重为 0 时不影响结果
 +	return WeightedGroupScore(s, rule.Weights, 50)
++}
++
++// sortGroupsByLocalQuality 切换目标选择：优先比较候选各自的「近 N 次真实请求」表现。
++// 有样本（≥3 条）的分组按本地加权分降序（首字 + 缓存，按这两项权重归一），
++// 无样本的分组排在后面并按全局状态评分降序兜底，避免冷启动分组被误判。
++func sortGroupsByLocalQuality(groups []string, tokenId int, rule model.AutoSwitchRule) {
++	globalScores := GetGroupScoresWindow(rule.ScoreWindow)
++	globalOf := func(g string) float64 {
++		if len(globalScores) == 0 {
++			return -1
++		}
++		if s, ok := globalScores[g]; ok {
++			return s.Score
++		}
++		return -1
++	}
++	type entry struct {
++		hasLocal bool
++		local    float64
++		global   float64
++	}
++	stats := make(map[string]entry, len(groups))
++	for _, g := range groups {
++		e := entry{global: globalOf(g)}
++		if st := TokenGroupQuality(tokenId, g, rule); st != nil && st.samples >= 3 {
++			var sum, weight float64
++			if rule.Weights.FirstToken > 0 {
++				sum += FtScore(st.ftAvg) * float64(rule.Weights.FirstToken)
++				weight += float64(rule.Weights.FirstToken)
++			}
++			if rule.Weights.Cache > 0 && st.cache > 0 {
++				sum += clampPct(st.cache) * float64(rule.Weights.Cache)
++				weight += float64(rule.Weights.Cache)
++			}
++			// 两项权重都为 0 时本地分无意义，退回全局评分
++			if weight > 0 {
++				e.hasLocal = true
++				e.local = sum / weight
++			}
++		}
++		stats[g] = e
++	}
++	sort.SliceStable(groups, func(i, j int) bool {
++		a, b := stats[groups[i]], stats[groups[j]]
++		if a.hasLocal != b.hasLocal {
++			return a.hasLocal
++		}
++		if a.hasLocal && a.local != b.local {
++			return a.local > b.local
++		}
++		if a.global != b.global {
++			return a.global > b.global
++		}
++		return groups[i] < groups[j]
++	})
++}
+diff --git a/service/interrupted_billing.go b/service/interrupted_billing.go
+new file mode 100644
+index 0000000..5d314bc
+--- /dev/null
++++ b/service/interrupted_billing.go
+@@ -0,0 +1,144 @@
++package service
++
++import (
++	"strconv"
++	"time"
++
++	"github.com/QuantumNous/new-api/common"
++	"github.com/QuantumNous/new-api/constant"
++	"github.com/QuantumNous/new-api/relaykit/dto"
++	"github.com/QuantumNous/new-api/model"
++	relaycommon "github.com/QuantumNous/new-api/relay/common"
++	"github.com/gin-gonic/gin"
++)
++
++// 流式中断（截断）计费修正：
++//
++//	1) 还没输出实质内容（正文/工具调用都为 0）就断开 → 不计费，预扣额度全额退回
++//	2) 已输出一部分内容、但上游未返回 usage → 仍按已消耗部分结算，
++//	   但按该会话在同一渠道上的近期缓存命中率折算缓存（封顶 90%，不超过历史上下文规模）
++//	3) 上游返回了精确 usage（含缓存数）→ 一律以上游数据为准，不做修正
++//
++// 只有「本地估算的 usage」才参与修正：上游真实 usage 通过 ContextKeyLocalCountTokens 区分。
++
++const (
++	// interruptedCacheCap 中断结算时缓存折算上限（90%）
++	interruptedCacheCap = 0.90
++	// sessionCacheWindowSec 会话缓存画像的时间窗口（1 小时）
++	sessionCacheWindowSec = 3600
++	// sessionCacheMinSamples 至少要有几条历史请求才采信缓存画像
++	sessionCacheMinSamples = 2
++)
++
++// isInterruptedStream 判断本次流是否属于「非正常结束」。
++// done（收到 [DONE]/正常收尾）不算中断；timeout/eof/客户端断开/扫描错误/上游报错都算。
++func isInterruptedStream(st *relaycommon.StreamStatus) bool {
++	if st == nil {
++		return false
++	}
++	switch st.EndReason {
++	case relaycommon.StreamEndReasonTimeout,
++		relaycommon.StreamEndReasonClientGone,
++		relaycommon.StreamEndReasonScannerErr,
++		relaycommon.StreamEndReasonEOF,
++		relaycommon.StreamEndReasonHandlerStop,
++		relaycommon.StreamEndReasonPanic,
++		relaycommon.StreamEndReasonPingFail:
++		return true
++	}
++	// 结束原因看起来正常，但协议层已标记失败/不完整（上游在流里报了错）
++	outcome := st.ResponseOutcome()
++	if outcome == string(relaycommon.ResponseOutcomeFailed) ||
++		outcome == string(relaycommon.ResponseOutcomeIncomplete) {
++		return true
++	}
++	return false
++}
++
++// sessionCacheProfile 取该会话在同一渠道上的近期缓存画像：
++// 返回（加权命中率 0-1，历史上下文最大 prompt tokens，是否有足够样本）。
++// 同 token + 同渠道 + 同模型，1 小时内至少 2 条成功请求才采信。
++func sessionCacheProfile(relayInfo *relaycommon.RelayInfo) (float64, int, bool) {
++	if model.DB == nil || relayInfo == nil || relayInfo.TokenId <= 0 || relayInfo.ChannelId <= 0 {
++		return 0, 0, false
++	}
++	since := time.Now().Add(-sessionCacheWindowSec * time.Second).Unix()
++	var samples int
++	var cacheRate float64
++	var maxPrompt int
++	err := model.DB.Raw(
++		`SELECT COUNT(*),
++		        COALESCE(SUM(CAST(COALESCE(json_extract(other, '$.cache_tokens'), 0) AS INTEGER)) * 1.0
++		                 / NULLIF(SUM(prompt_tokens), 0), 0),
++		        COALESCE(MAX(prompt_tokens), 0)
++		 FROM logs
++		 WHERE type = 2 AND token_id = ? AND channel_id = ? AND model_name = ? AND created_at >= ?`,
++		relayInfo.TokenId, relayInfo.ChannelId, relayInfo.GetBillingModelName(), since,
++	).Row().Scan(&samples, &cacheRate, &maxPrompt)
++	if err != nil || samples < sessionCacheMinSamples || cacheRate <= 0 {
++		return 0, 0, false
++	}
++	return cacheRate, maxPrompt, true
++}
++
++// applyInterruptedBilling 对「本地估算 + 流式中断」的 usage 做计费修正。
++func applyInterruptedBilling(c *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage) *dto.Usage {
++	if usage == nil || relayInfo == nil || c == nil {
++		return usage
++	}
++	// 上游返回了真实 usage：按上游数据结算
++	if !common.GetContextKeyBool(c, constant.ContextKeyLocalCountTokens) {
++		return usage
++	}
++	if !isInterruptedStream(relayInfo.StreamStatus) {
++		return usage
++	}
++
++	// 规则 1：没有输出实质内容 → 不计费（后续 SettleBilling 会退全额）
++	if usage.CompletionTokens <= 0 {
++		usage.PromptTokens = 0
++		usage.CompletionTokens = 0
++		usage.TotalTokens = 0
++		usage.PromptTokensDetails.CachedTokens = 0
++		usage.PromptTokensDetails.CachedCreationTokens = 0
++		usage.PromptTokensDetails.CacheWriteTokens = 0
++		usage.PromptTokensDetails.CacheCreationInputTokens = 0
++		usage.PromptTokensDetails.ImageTokens = 0
++		usage.PromptTokensDetails.AudioTokens = 0
++		common.SetContextKey(c, constant.ContextKeyInterruptedBillingNote,
++			"Stream interrupted before any content was produced, nothing was charged (pre-consumed quota refunded)")
++		return usage
++	}
++
++	// 规则 3（部分）：上游已经返回了真实缓存命中数（如 Claude 的 message_start，
++	// 即使后续截断也已给出 cache_read_input_tokens）→ 以真实数据为准，不再折算
++	if usage.PromptTokensDetails.CachedTokens > 0 {
++		return usage
++	}
++
++	// 规则 2：有部分输出 → 按会话近期缓存命中率折算缓存（封顶 90%）
++	rate, maxCtx, ok := sessionCacheProfile(relayInfo)
++	if !ok {
++		common.SetContextKey(c, constant.ContextKeyInterruptedBillingNote,
++			"Stream interrupted, upstream returned no usage; billed by estimate without cache discount (new session on this channel)")
++		return usage
++	}
++	if rate > interruptedCacheCap {
++		rate = interruptedCacheCap
++	}
++	cached := int(float64(usage.PromptTokens) * rate)
++	if maxCtx > 0 && cached > maxCtx {
++		cached = maxCtx
++	}
++	if cached > usage.PromptTokens {
++		cached = usage.PromptTokens
++	}
++	usage.PromptTokensDetails.CachedTokens = cached
++
++	note := "Stream interrupted, upstream returned no usage; cache discounted at this session's recent hit rate"
++	if cached > 0 {
++		note += " (" + strconv.Itoa(cached) + " cached tokens)"
++	}
++	common.SetContextKey(c, constant.ContextKeyInterruptedBillingNote, note)
++	return usage
 +}
 diff --git a/service/portal_scores.go b/service/portal_scores.go
 new file mode 100644
@@ -1612,6 +1874,37 @@ index 37dfebc..35b908c 100644
 -	model.RecordErrorLog(c, userId, channelId, modelName, tokenName, err.MaskSensitiveErrorWithStatusCode(common.UpstreamAddresses(c)...), tokenId, useTimeSeconds, common.GetContextKeyBool(c, constant.ContextKeyIsStream), userGroup, other)
 +	model.RecordErrorLog(c, userId, channelId, modelName, tokenName, err.MaskSensitiveErrorWithStatusCode(common.UpstreamAddresses(c)...), tokenId, useTimeSeconds, common.GetContextKeyBool(c, constant.ContextKeyIsStream), routingGroup, other)
  }
+diff --git a/service/text_quota.go b/service/text_quota.go
+index 03a0a31..6bb4875 100644
+--- a/service/text_quota.go
++++ b/service/text_quota.go
+@@ -251,8 +251,14 @@ func calculateTextQuotaSummary(ctx *gin.Context, relayInfo *relaycommon.RelayInf
+ 			CompletionTokens: 0,
+ 			TotalTokens:      relayInfo.GetEstimatePromptTokens(),
+ 		}
++		// 标记为本地估算：中断结算修正会据此判断能否按会话缓存率折算
++		common.SetContextKey(ctx, constant.ContextKeyLocalCountTokens, true)
+ 	}
+ 
++	// 流式中断（截断）结算修正：
++	// 无实质输出 → 不计费；有部分输出 → 按会话近期缓存命中率折算缓存
++	usage = applyInterruptedBilling(ctx, relayInfo, usage)
++
+ 	summary.PromptTokens = usage.PromptTokens
+ 	summary.CompletionTokens = usage.CompletionTokens
+ 	summary.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+@@ -410,6 +416,11 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
+ 	adminRejectReason := common.GetContextKeyString(ctx, constant.ContextKeyAdminRejectReason)
+ 	summary := calculateTextQuotaSummary(ctx, relayInfo, billingUsage)
+ 
++	// 流式中断的结算说明（不扣费 / 按会话缓存率折算）
++	if note := common.GetContextKeyString(ctx, constant.ContextKeyInterruptedBillingNote); note != "" {
++		extraContent = append(extraContent, common.NewMessage(note))
++	}
++
+ 	var tieredResult *billingexpr.TieredResult
+ 	var tieredTokens billingexpr.TokenParams
+ 	tieredBillingApplied := false
 diff --git a/web/package.json b/web/package.json
 index 15e7961..3343226 100644
 --- a/web/package.json
@@ -4051,10 +4344,10 @@ index 684cef5..383ea61 100644
                  control={form.control}
 diff --git a/web/src/features/keys/components/group-strategy-picker.tsx b/web/src/features/keys/components/group-strategy-picker.tsx
 new file mode 100644
-index 0000000..a066631
+index 0000000..005a970
 --- /dev/null
 +++ b/web/src/features/keys/components/group-strategy-picker.tsx
-@@ -0,0 +1,880 @@
+@@ -0,0 +1,901 @@
 +import { useEffect, useMemo, useState } from 'react'
 +import type { ReactNode } from 'react'
 +import { ChevronRight, Gauge, Layers, ShieldAlert } from 'lucide-react'
@@ -4096,6 +4389,8 @@ index 0000000..a066631
 +  cooldown_min: number
 +  /** 选组统计窗口 */
 +  score_window: '1h' | '6h' | '12h' | '24h'
++  /** 切换目标依据：local = 候选各自近 N 次真实请求；score = 分组状态页评分 */
++  pick: 'local' | 'score'
 +  /** 综合评分权重 */
 +  weights: AutoSwitchWeightsValue
 +}
@@ -4657,6 +4952,25 @@ index 0000000..a066631
 +                </MiniSelect>
 +              </Row>
 +
++              <Row
++                label={t('Switch target basis')}
++                hint={t(
++                  'Local picks the group with the best recent requests; status score uses the group plaza ranking.'
++                )}
++              >
++                <MiniSelect
++                  value={rule.pick ?? 'local'}
++                  disabled={disabled}
++                  onChange={(v) =>
++                    patchRule({ pick: v as AutoSwitchRuleValue['pick'] })
++                  }
++                  className='w-28'
++                >
++                  <option value='local'>{t('Local last N requests')}</option>
++                  <option value='score'>{t('Group status score')}</option>
++                </MiniSelect>
++              </Row>
++
 +              <button
 +                type='button'
 +                disabled={disabled}
@@ -4992,10 +5306,10 @@ index 4e2ddbe..f02a085 100644
          </SectionPageLayout.Content>
        </SectionPageLayout>
 diff --git a/web/src/features/keys/lib/api-key-form.ts b/web/src/features/keys/lib/api-key-form.ts
-index 9c71df7..127adfd 100644
+index 9c71df7..9fb2110 100644
 --- a/web/src/features/keys/lib/api-key-form.ts
 +++ b/web/src/features/keys/lib/api-key-form.ts
-@@ -44,6 +44,34 @@ export function getApiKeyFormSchema(t: TFunction, maxAutoGroups = 5) {
+@@ -44,6 +44,35 @@ export function getApiKeyFormSchema(t: TFunction, maxAutoGroups = 5) {
        group: z.string().optional(),
        auto_groups_mode: z.enum(['inherit', 'custom']),
        auto_groups: z.array(z.string()),
@@ -5016,6 +5330,7 @@ index 9c71df7..127adfd 100644
 +          eval_every: z.number().optional(),
 +          cooldown_min: z.number().optional(),
 +          score_window: z.enum(['1h', '6h', '12h', '24h']).optional(),
++          pick: z.enum(['local', 'score']).optional(),
 +          weights: z
 +            .object({
 +              uptime: z.number(),
@@ -5030,7 +5345,7 @@ index 9c71df7..127adfd 100644
        cross_group_retry: z.boolean().optional(),
        tokenCount: z.number().min(1).optional(),
      })
-@@ -104,6 +132,31 @@ export type ApiKeyFormValues = z.infer<ReturnType<typeof getApiKeyFormSchema>>
+@@ -104,6 +133,32 @@ export type ApiKeyFormValues = z.infer<ReturnType<typeof getApiKeyFormSchema>>
  // Form Defaults
  // ============================================================================
  
@@ -5056,13 +5371,14 @@ index 9c71df7..127adfd 100644
 +  eval_every: 1,
 +  cooldown_min: 5,
 +  score_window: '1h' as const,
++  pick: 'local' as const,
 +  weights: { ...DEFAULT_AUTO_SWITCH_WEIGHTS },
 +}
 +
  export const API_KEY_FORM_DEFAULT_VALUES: ApiKeyFormValues = {
    name: '',
    remain_quota_dollars: 10,
-@@ -115,6 +168,9 @@ export const API_KEY_FORM_DEFAULT_VALUES: ApiKeyFormValues = {
+@@ -115,6 +170,9 @@ export const API_KEY_FORM_DEFAULT_VALUES: ApiKeyFormValues = {
    group: DEFAULT_GROUP,
    auto_groups_mode: 'inherit',
    auto_groups: [],
@@ -5072,7 +5388,7 @@ index 9c71df7..127adfd 100644
    cross_group_retry: true,
    tokenCount: 1,
  }
-@@ -127,6 +183,9 @@ export function getApiKeyFormDefaultValues(
+@@ -127,6 +185,9 @@ export function getApiKeyFormDefaultValues(
      group: defaultUseAutoGroup ? 'auto' : DEFAULT_GROUP,
      auto_groups_mode: 'inherit',
      auto_groups: [],
@@ -5082,7 +5398,7 @@ index 9c71df7..127adfd 100644
      cross_group_retry: defaultUseAutoGroup,
    }
  }
-@@ -159,6 +218,13 @@ export function transformFormDataToPayload(
+@@ -159,6 +220,13 @@ export function transformFormDataToPayload(
        data.group === 'auto' && data.auto_groups_mode === 'custom'
          ? data.auto_groups
          : [],
@@ -5096,7 +5412,7 @@ index 9c71df7..127adfd 100644
      cross_group_retry: data.group === 'auto' ? !!data.cross_group_retry : false,
    }
  }
-@@ -194,6 +260,16 @@ export function transformApiKeyToFormDefaults(
+@@ -194,6 +262,16 @@ export function transformApiKeyToFormDefaults(
      group: apiKey.group || DEFAULT_GROUP,
      auto_groups_mode: autoGroupsMode,
      auto_groups: autoGroups,
@@ -5127,10 +5443,10 @@ index 4f904ac..d5122e0 100644
    transformFormDataToPayload,
    transformApiKeyToFormDefaults,
 diff --git a/web/src/features/keys/types.ts b/web/src/features/keys/types.ts
-index 964b65c..93c456f 100644
+index 964b65c..6ff8ada 100644
 --- a/web/src/features/keys/types.ts
 +++ b/web/src/features/keys/types.ts
-@@ -35,6 +35,54 @@ export const apiKeySchema = z.object({
+@@ -35,6 +35,55 @@ export const apiKeySchema = z.object({
    accessed_time: z.number(),
    group: z.string().nullish().default(''),
    auto_groups: z.array(z.string()).nullish().default(null),
@@ -5168,6 +5484,7 @@ index 964b65c..93c456f 100644
 +        eval_every: z.number().optional(),
 +        cooldown_min: z.number().optional(),
 +        score_window: z.enum(['1h', '6h', '12h', '24h']).optional(),
++        pick: z.enum(['local', 'score']).optional(),
 +        weights: z
 +          .object({
 +            uptime: z.number(),
@@ -5185,7 +5502,7 @@ index 964b65c..93c456f 100644
    cross_group_retry: z
      .preprocess((v) => {
        if (v === 1) return true
-@@ -95,6 +143,10 @@ export interface ApiKeyFormData {
+@@ -95,6 +144,10 @@ export interface ApiKeyFormData {
    allow_user_quota_query: boolean
    group: string
    auto_groups: string[]
@@ -6142,7 +6459,7 @@ index d536b1b..413c987 100644
          id: 'personal',
          title: t('Personal'),
 diff --git a/web/src/i18n/locales/en.json b/web/src/i18n/locales/en.json
-index bda09fb..54c5449 100644
+index bda09fb..e569d8d 100644
 --- a/web/src/i18n/locales/en.json
 +++ b/web/src/i18n/locales/en.json
 @@ -2982,7 +2982,7 @@
@@ -6154,7 +6471,7 @@ index bda09fb..54c5449 100644
      "For a stronger password": "For a stronger password",
      "For advanced custom channels this applies only to /v1/responses routes without protocol conversion.": "For advanced custom channels this applies only to /v1/responses routes without protocol conversion.",
      "For channels added after May 10, 2025, no need to remove \".\" from model names during deployment": "For channels added after May 10, 2025, no need to remove \".\" from model names during deployment",
-@@ -7818,6 +7818,90 @@
+@@ -7818,6 +7818,94 @@
      "Zhipu V4": "Zhipu V4",
      "Zoom": "Zoom",
      "Plugin routes": "Plugin routes",
@@ -6243,11 +6560,15 @@ index bda09fb..54c5449 100644
 +    "Raw cache rate": "Raw cache rate",
 +    "below (%)": "below (%)",
 +    "Switch cooldown (minutes)": "Switch cooldown (minutes)",
-+    "Filter only, not saved to the key": "Filter only, not saved to the key"
++    "Filter only, not saved to the key": "Filter only, not saved to the key",
++    "Switch target basis": "Switch target basis",
++    "Local picks the group with the best recent requests; status score uses the group plaza ranking.": "Local picks the group with the best recent requests; status score uses the group plaza ranking.",
++    "Local last N requests": "Local last N requests",
++    "Group status score": "Group status score"
    }
  }
 diff --git a/web/src/i18n/locales/zh.json b/web/src/i18n/locales/zh.json
-index 52369e3..e921eed 100644
+index 52369e3..7bb7eab 100644
 --- a/web/src/i18n/locales/zh.json
 +++ b/web/src/i18n/locales/zh.json
 @@ -2982,7 +2982,7 @@
@@ -6268,7 +6589,7 @@ index 52369e3..e921eed 100644
      "Pick at least one model": "至少选择一个模型",
      "Pick models and derive the other side with a rule to create request-to-upstream mappings.": "选择模型并用规则派生另一侧名称，生成「请求模型 → 上游模型」映射。",
      "Pick or create both a store and a product before saving.": "保存前请同时选择或创建店铺和产品。",
-@@ -7818,6 +7818,90 @@
+@@ -7818,6 +7818,94 @@
      "Zhipu V4": "智谱 V4",
      "Zoom": "缩放",
      "Plugin routes": "插件路由",
@@ -6357,7 +6678,11 @@ index 52369e3..e921eed 100644
 +    "Raw cache rate": "原始缓存率",
 +    "below (%)": "低于百分之多少",
 +    "Switch cooldown (minutes)": "切换冷却（分钟）",
-+    "Filter only, not saved to the key": "仅筛选候选，不写入令牌"
++    "Filter only, not saved to the key": "仅筛选候选，不写入令牌",
++    "Switch target basis": "切换目标依据",
++    "Local picks the group with the best recent requests; status score uses the group plaza ranking.": "本地按候选各自近 N 次真实请求择优；状态评分沿用分组广场排序。",
++    "Local last N requests": "本地近 N 次请求",
++    "Group status score": "分组状态评分"
    }
  }
 diff --git a/web/src/routeTree.gen.ts b/web/src/routeTree.gen.ts
